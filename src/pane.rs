@@ -2816,19 +2816,32 @@ impl PaneRuntime {
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }
             tokio::spawn(async move {
-                let exit_reason = match crate::pty::backend::wait_for_child(child).await {
-                    Ok(status) => {
-                        let exit_reason = crate::platform::classify_child_exit(&status);
-                        let status_text = format!("{status:?}");
-                        crate::logging::pane_exited(pane_id.raw(), &status_text);
-                        exit_reason
-                    }
-                    Err(e) => {
-                        crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string());
-                        crate::platform::ChildExitReason::WaitFailed
-                    }
-                };
+                let (exit_reason, exit_code) =
+                    match crate::pty::backend::wait_for_child(child).await {
+                        Ok(status) => {
+                            let exit_reason = crate::platform::classify_child_exit(&status);
+                            let status_text = format!("{status:?}");
+                            crate::logging::pane_exited(pane_id.raw(), &status_text);
+                            let exit_code = status
+                                .signal()
+                                .is_none()
+                                .then(|| i32::try_from(status.exit_code()).ok())
+                                .flatten();
+                            (exit_reason, exit_code)
+                        }
+                        Err(e) => {
+                            crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string());
+                            (crate::platform::ChildExitReason::WaitFailed, None)
+                        }
+                    };
                 child_wait_completed.store(true, Ordering::Release);
+                if let Err(e) = events
+                    .send(AppEvent::PaneExitStatus { pane_id, exit_code })
+                    .await
+                {
+                    error!(pane = pane_id.raw(), err = %e, "failed to send PaneExitStatus event");
+                    return;
+                }
                 if let Err(e) = events
                     .send(AppEvent::PaneDied {
                         pane_id,
