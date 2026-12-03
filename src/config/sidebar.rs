@@ -425,43 +425,75 @@ where
     Ok(rows_by_agent)
 }
 
+fn deserialize_optional_sidebar_rows<'de, D>(
+    deserializer: D,
+) -> Result<Option<AgentSidebarRows>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_sidebar_rows(deserializer).map(Some)
+}
+
+fn default_agent_rows() -> &'static AgentSidebarRows {
+    static ROWS: std::sync::LazyLock<AgentSidebarRows> = std::sync::LazyLock::new(|| {
+        vec![
+            vec![
+                AgentSidebarToken::StateIcon,
+                AgentSidebarToken::Machine,
+                AgentSidebarToken::Workspace,
+                AgentSidebarToken::Tab,
+            ],
+            vec![AgentSidebarToken::AgentIcon, AgentSidebarToken::Agent],
+        ]
+    });
+    &ROWS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentsSidebarConfig {
-    #[serde(deserialize_with = "deserialize_sidebar_rows")]
-    pub rows: AgentSidebarRows,
+    /// None 表示用户没有配置：plain 用默认行模板，compact/full 卡片保持固定布局。
+    #[serde(
+        deserialize_with = "deserialize_optional_sidebar_rows",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rows: Option<AgentSidebarRows>,
     #[serde(default, deserialize_with = "deserialize_rows_by_agent")]
     pub rows_by_agent: BTreeMap<String, AgentSidebarRows>,
     pub row_gap: u16,
     pub card_style: SidebarCardStyle,
     /// 在支持 Kitty Unicode 占位符的终端里，于 Agents 面板和窗格边框标题显示智能体图标（agent icon）。
     pub icons: bool,
+    /// 是否在条目右侧显示状态文字（running / input / done 等）。
+    pub state_badge: bool,
 }
 
 impl AgentsSidebarConfig {
     pub(crate) fn rows_for_agent(&self, agent: Option<Agent>) -> &AgentSidebarRows {
+        self.configured_rows_for_agent(agent)
+            .unwrap_or_else(|| default_agent_rows())
+    }
+
+    /// 只返回用户显式配置的行模板（`rows_by_agent` 优先于 `rows`）；卡片样式据此决定是否放弃固定布局。
+    pub(crate) fn configured_rows_for_agent(
+        &self,
+        agent: Option<Agent>,
+    ) -> Option<&AgentSidebarRows> {
         agent
             .and_then(|agent| self.rows_by_agent.get(crate::detect::agent_label(agent)))
-            .unwrap_or(&self.rows)
+            .or(self.rows.as_ref())
     }
 }
 
 impl Default for AgentsSidebarConfig {
     fn default() -> Self {
         Self {
-            rows: vec![
-                vec![
-                    AgentSidebarToken::StateIcon,
-                    AgentSidebarToken::Machine,
-                    AgentSidebarToken::Workspace,
-                    AgentSidebarToken::Tab,
-                ],
-                vec![AgentSidebarToken::AgentIcon, AgentSidebarToken::Agent],
-            ],
+            rows: None,
             rows_by_agent: BTreeMap::new(),
             row_gap: DEFAULT_SIDEBAR_ROW_GAP,
             card_style: SidebarCardStyle::Plain,
             icons: true,
+            state_badge: true,
         }
     }
 }
@@ -512,8 +544,8 @@ mod tests {
     fn defaults_match_the_compact_agent_and_existing_space_layouts() {
         let config = SidebarConfig::default();
         assert_eq!(
-            config.agents.rows,
-            vec![
+            config.agents.rows_for_agent(None),
+            &vec![
                 vec![
                     AgentSidebarToken::StateIcon,
                     AgentSidebarToken::Machine,
@@ -523,6 +555,8 @@ mod tests {
                 vec![AgentSidebarToken::AgentIcon, AgentSidebarToken::Agent],
             ]
         );
+        assert_eq!(config.agents.rows, None);
+        assert!(config.agents.state_badge);
         assert!(config.agents.rows_by_agent.is_empty());
         assert_eq!(config.agents.row_gap, 0);
         assert_eq!(config.agents.card_style, SidebarCardStyle::Plain);
@@ -539,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn state_badge_parses_and_unset_rows_stay_unconfigured() {
+        let config: crate::config::Config =
+            toml::from_str("[ui.sidebar.agents]\nstate_badge = false\ncard_style = \"compact\"\n")
+                .expect("state badge config");
+        let agents = &config.ui.sidebar.agents;
+        assert!(!agents.state_badge);
+        assert_eq!(agents.rows, None);
+        assert_eq!(agents.configured_rows_for_agent(Some(Agent::Claude)), None);
+        assert_eq!(
+            toml::from_str::<AgentsSidebarConfig>(&toml::to_string(agents).unwrap()).unwrap(),
+            *agents
+        );
+    }
+
+    #[test]
     fn agent_icons_can_be_disabled_and_the_token_roundtrips() {
         let config: crate::config::Config = toml::from_str(
             "[ui.sidebar.agents]\nicons = false\nrows = [[\"agent_icon\", \"agent\"]]\n",
@@ -548,7 +597,10 @@ mod tests {
         assert!(!agents.icons);
         assert_eq!(
             agents.rows,
-            vec![vec![AgentSidebarToken::AgentIcon, AgentSidebarToken::Agent]]
+            Some(vec![vec![
+                AgentSidebarToken::AgentIcon,
+                AgentSidebarToken::Agent
+            ]])
         );
         let encoded = toml::to_string(agents).unwrap();
         assert_eq!(
@@ -611,7 +663,7 @@ row_gap = 3
         .expect("sidebar token config");
 
         assert_eq!(
-            config.ui.sidebar.agents.rows[1],
+            config.ui.sidebar.agents.rows_for_agent(None)[1],
             vec![
                 AgentSidebarToken::StateText,
                 AgentSidebarToken::Agent,
@@ -619,7 +671,7 @@ row_gap = 3
             ]
         );
         assert_eq!(
-            config.ui.sidebar.agents.rows[2],
+            config.ui.sidebar.agents.rows_for_agent(None)[2],
             vec![
                 AgentSidebarToken::TerminalTitle,
                 AgentSidebarToken::TerminalTitleStripped,
@@ -660,7 +712,7 @@ rows = [[{ token = "git_status", fg = "#ff00aa" }], [{ token = "$jj", bold = tru
         )
         .unwrap();
 
-        let (token, style) = config.ui.sidebar.agents.rows[0][0].parts();
+        let (token, style) = config.ui.sidebar.agents.rows_for_agent(None)[0][0].parts();
         assert_eq!(token, &AgentSidebarToken::Workspace);
         assert_eq!(style.bold, Some(false));
         assert_eq!(
@@ -668,7 +720,7 @@ rows = [[{ token = "git_status", fg = "#ff00aa" }], [{ token = "$jj", bold = tru
             ratatui::style::Color::Rgb(0xaa, 0xbb, 0xcc)
         );
         assert_eq!(
-            config.ui.sidebar.agents.rows[0][1],
+            config.ui.sidebar.agents.rows_for_agent(None)[0][1],
             AgentSidebarToken::Workspace
         );
 

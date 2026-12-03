@@ -17,11 +17,13 @@ pub(super) struct AgentRow {
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
     pub(super) card: AgentCardContent,
+    /// 用户为该 agent 显式配置了行模板时，compact/full 卡片改按 `rows` 渲染框内内容。
+    pub(super) card_uses_rows: bool,
     /// None 表示不显示图标（配置关闭或宿主终端不支持）。
     pub(super) icon: Option<AgentIconSlot>,
 }
 
-/// Fixed content of an Agents card; card styles ignore the `rows` template.
+/// Fixed content of an Agents card, used when no `rows` template is configured.
 pub(super) struct AgentCardContent {
     pub(super) label: String,
     /// 所属 space（workspace）名，compact 卡片画在上边框。
@@ -64,6 +66,7 @@ impl AgentCardContent {
 pub(super) fn agent_row_lines(row: &AgentRow, style: SidebarCardStyle) -> usize {
     match style {
         SidebarCardStyle::Plain => row.rows.len().max(1),
+        _ if row.card_uses_rows => row.rows.len().max(1) + 2,
         SidebarCardStyle::Compact => 3,
         SidebarCardStyle::Full => 4,
     }
@@ -388,6 +391,10 @@ pub(super) fn agent_row(
         focused: agent.focused,
         rows,
         card,
+        card_uses_rows: config
+            .agents
+            .configured_rows_for_agent(canonical_agent)
+            .is_some(),
         icon,
     })
 }
@@ -433,15 +440,11 @@ fn render_plain_agent_row(
         super::agent_animation::indicator_icon(row.status, config.status_indicators),
         Style::default().fg(status_color(row.status, palette)),
     );
-    let rows = if row.rows.is_empty() {
-        vec![vec![crate::ui::ResolvedToken {
-            kind: crate::ui::ResolvedTokenKind::StateIcon,
-            style: Default::default(),
-        }]]
-    } else {
-        row.rows.clone()
-    };
-    for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
+    for (index, tokens) in display_rows(row)
+        .iter()
+        .take(rect.height as usize)
+        .enumerate()
+    {
         let indent = if index == 0 { 1 } else { 3 };
         let has_icon = tokens
             .iter()
@@ -456,7 +459,8 @@ fn render_plain_agent_row(
             (content.next(), content.next()),
             (Some(token), None) if matches!(token.kind, crate::ui::ResolvedTokenKind::Agent(_))
         );
-        let badge = (rect.width >= 20 && agent_only).then_some(status_badge_text(row.status));
+        let badge = (config.agents.state_badge && rect.width >= 20 && agent_only)
+            .then_some(status_badge_text(row.status));
         // One cell of gap before the status text and one cell of right margin.
         let badge_width = badge.map_or(0, |text| text.len() as u16 + 2);
         let y = rect.y + index as u16;
@@ -506,8 +510,26 @@ fn render_plain_agent_row(
     }
 }
 
-/// compact 卡片把 space 名画在上边框，内容保持一行（`icon name · 机器/标签页/窗格  state`）；
-/// full 卡片把位置（`machine · space · tab · pane`）放到单独一行。
+/// 所有行的 token 都解析为空时用状态图标兜底，保证条目仍然可见。
+fn display_rows(row: &AgentRow) -> std::borrow::Cow<'_, [Vec<crate::ui::ResolvedToken>]> {
+    if row.rows.is_empty() {
+        std::borrow::Cow::Owned(vec![vec![crate::ui::ResolvedToken {
+            kind: crate::ui::ResolvedTokenKind::StateIcon,
+            style: Default::default(),
+        }]])
+    } else {
+        std::borrow::Cow::Borrowed(&row.rows)
+    }
+}
+
+struct CardStyles {
+    name: Style,
+    secondary: Style,
+    status: Style,
+}
+
+/// compact 卡片把 space 名画在上边框；框内内容按 `rows` 模板渲染，未配置模板时用固定布局：
+/// compact 一行（`icon name · 机器/标签页/窗格  state`），full 另起一行放位置（`machine · space · tab · pane`）。
 pub(super) fn render_agent_card(
     buffer: &mut Buffer,
     rect: Rect,
@@ -530,34 +552,99 @@ pub(super) fn render_agent_card(
         super::sidebar_card::draw_card_border_title(buffer, rect, &row.card.space, border);
     }
 
-    let name_style = Style::default()
-        .fg(if row.focused {
-            palette.text
+    let styles = CardStyles {
+        name: Style::default()
+            .fg(if row.focused {
+                palette.text
+            } else {
+                palette.subtext0
+            })
+            .add_modifier(Modifier::BOLD),
+        secondary: Style::default().fg(if row.focused {
+            palette.mauve
         } else {
-            palette.subtext0
-        })
-        .add_modifier(Modifier::BOLD);
-    let secondary_style = Style::default().fg(if row.focused {
-        palette.mauve
+            palette.overlay0
+        }),
+        status: Style::default().fg(status_color(row.status, palette)),
+    };
+    if row.card_uses_rows {
+        render_card_rows(buffer, rect, row, config, &styles, hits);
     } else {
-        palette.overlay0
-    });
-    let status_style = Style::default().fg(status_color(row.status, palette));
+        render_fixed_card_content(buffer, rect, row, config, style, &styles, hits);
+    }
+}
+
+fn render_card_rows(
+    buffer: &mut Buffer,
+    rect: Rect,
+    row: &AgentRow,
+    config: &ClientShellConfig,
+    styles: &CardStyles,
+    hits: &mut ShellHitMap,
+) {
+    let inner_left = rect.x + 2;
+    let inner_right = rect.right().saturating_sub(2);
+    let icon = (
+        super::agent_animation::indicator_icon(row.status, config.status_indicators),
+        styles.status,
+    );
+    let capacity = rect.height.saturating_sub(2) as usize;
+    for (index, tokens) in display_rows(row).iter().take(capacity).enumerate() {
+        let y = rect.y + 1 + index as u16;
+        let text_right = if index == 0 {
+            put_card_state_badge(buffer, rect, y, row, config, styles, hits)
+        } else {
+            inner_right
+        };
+        if tokens
+            .iter()
+            .any(|token| matches!(token.kind, crate::ui::ResolvedTokenKind::AgentIcon(_)))
+        {
+            register_icon(row, hits);
+        }
+        let width = text_right.saturating_sub(inner_left);
+        let spans = crate::ui::resolved_token_spans(
+            tokens,
+            icon,
+            styles.status,
+            styles.name,
+            styles.secondary,
+            styles.secondary,
+            &config.palette,
+            width as usize,
+            |offset| {
+                let x = inner_left.saturating_add(offset.min(u16::MAX as usize) as u16);
+                if x < text_right {
+                    hits.agent_indicators
+                        .push(super::agent_animation::AgentIndicator {
+                            rect: Rect::new(x, y, 1, 1),
+                            status: row.status,
+                            spinner: true,
+                        });
+                }
+            },
+        );
+        Paragraph::new(Line::from(spans)).render(Rect::new(inner_left, y, width, 1), buffer);
+    }
+}
+
+fn render_fixed_card_content(
+    buffer: &mut Buffer,
+    rect: Rect,
+    row: &AgentRow,
+    config: &ClientShellConfig,
+    style: SidebarCardStyle,
+    styles: &CardStyles,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
     let inner_left = rect.x + 2;
     let inner_right = rect.right().saturating_sub(2);
     let y = rect.y + 1;
-
-    let state_text = status_badge_text(row.status);
-    let state_width = display_width(state_text) as u16;
-    let show_state = inner_right.saturating_sub(inner_left) >= state_width + MIN_CARD_NAME_WIDTH;
-    let text_right = if show_state {
-        inner_right.saturating_sub(state_width + 1)
-    } else {
-        inner_right
-    };
+    let text_right = put_card_state_badge(buffer, rect, y, row, config, styles, hits);
 
     let icon = super::agent_animation::indicator_icon(row.status, config.status_indicators);
-    let mut x = super::render::put_segment(buffer, inner_left, y, text_right, icon, status_style);
+    let mut x = super::render::put_segment(buffer, inner_left, y, text_right, icon, styles.status);
     if x > inner_left {
         hits.agent_indicators
             .push(super::agent_animation::AgentIndicator {
@@ -566,12 +653,12 @@ pub(super) fn render_agent_card(
                 spinner: true,
             });
     }
-    x = super::render::put_segment(buffer, x, y, text_right, " ", name_style);
+    x = super::render::put_segment(buffer, x, y, text_right, " ", styles.name);
     if let Some(icon) = row.icon {
-        x = put_card_icon(buffer, x, y, text_right, icon, name_style);
+        x = put_card_icon(buffer, x, y, text_right, icon, styles.name);
         register_icon(row, hits);
     }
-    x = super::render::put_segment(buffer, x, y, text_right, &row.card.label, name_style);
+    x = super::render::put_segment(buffer, x, y, text_right, &row.card.label, styles.name);
     if style == SidebarCardStyle::Compact {
         let context = row.card.context();
         if !context.is_empty() {
@@ -583,25 +670,8 @@ pub(super) fn render_agent_card(
                 " · ",
                 Style::default().fg(palette.overlay0),
             );
-            super::render::put_segment(buffer, x, y, text_right, &context, secondary_style);
+            super::render::put_segment(buffer, x, y, text_right, &context, styles.secondary);
         }
-    }
-    if show_state {
-        let state_rect = Rect::new(inner_right - state_width, y, state_width, 1);
-        super::render::put_segment(
-            buffer,
-            state_rect.x,
-            y,
-            inner_right,
-            state_text,
-            status_style,
-        );
-        hits.agent_indicators
-            .push(super::agent_animation::AgentIndicator {
-                rect: state_rect,
-                status: row.status,
-                spinner: false,
-            });
     }
     if style == SidebarCardStyle::Full && rect.height >= 4 {
         let location = row.card.location();
@@ -611,9 +681,46 @@ pub(super) fn render_agent_card(
             y + 1,
             inner_right,
             &location,
-            secondary_style,
+            styles.secondary,
         );
     }
+}
+
+/// 在卡片第 y 行右端画状态文字，返回左侧内容可用的右边界。
+/// 关闭 `state_badge` 或剩余宽度不足时不画，左侧内容占满整行。
+fn put_card_state_badge(
+    buffer: &mut Buffer,
+    rect: Rect,
+    y: u16,
+    row: &AgentRow,
+    config: &ClientShellConfig,
+    styles: &CardStyles,
+    hits: &mut ShellHitMap,
+) -> u16 {
+    let inner_left = rect.x + 2;
+    let inner_right = rect.right().saturating_sub(2);
+    let state_text = status_badge_text(row.status);
+    let state_width = display_width(state_text) as u16;
+    let fits = inner_right.saturating_sub(inner_left) >= state_width + MIN_CARD_NAME_WIDTH;
+    if !config.agents.state_badge || !fits {
+        return inner_right;
+    }
+    let state_rect = Rect::new(inner_right - state_width, y, state_width, 1);
+    super::render::put_segment(
+        buffer,
+        state_rect.x,
+        y,
+        inner_right,
+        state_text,
+        styles.status,
+    );
+    hits.agent_indicators
+        .push(super::agent_animation::AgentIndicator {
+            rect: state_rect,
+            status: row.status,
+            spinner: false,
+        });
+    inner_right.saturating_sub(state_width + 1)
 }
 
 /// 图标连同其后的空格完整放得下才画，避免只露出半张图。
