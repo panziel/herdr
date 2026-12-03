@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::AgentSidebarToken;
 
 fn agent(pane_id: &str, name: &str, status: AgentStatus, focused: bool) -> ClientShellAgent {
     ClientShellAgent {
@@ -239,4 +240,83 @@ fn plain_agent_list_keeps_token_rows_and_does_not_hover() {
         modifiers: KeyModifiers::NONE,
     })]);
     assert!(state.hovered_card.is_none());
+}
+
+#[test]
+fn configured_rows_replace_fixed_card_content_and_set_card_height() {
+    for style in [SidebarCardStyle::Compact, SidebarCardStyle::Full] {
+        let mut state = card_state(style);
+        state.config.agents.rows = Some(vec![
+            vec![AgentSidebarToken::StateIcon, AgentSidebarToken::Agent],
+            vec![AgentSidebarToken::Workspace],
+            vec![AgentSidebarToken::StateText],
+        ]);
+        let frame = state.compose(106, 30).unwrap();
+        let rect = state.hits.agents[0].0;
+        assert_eq!(rect.height, 5, "{style:?}");
+        let border_line = card_line(&frame, rect, rect.y);
+        assert_eq!(
+            border_line.starts_with("╭── duo "),
+            style == SidebarCardStyle::Compact,
+            "{border_line:?}"
+        );
+        let first = card_line(&frame, rect, rect.y + 1);
+        assert!(first.contains("◐ kiro"), "{first:?}");
+        assert!(
+            first.trim_end_matches(['│', ' ']).ends_with("running"),
+            "{first:?}"
+        );
+        assert!(card_line(&frame, rect, rect.y + 2).contains("duo"));
+        assert!(card_line(&frame, rect, rect.y + 3).contains("working"));
+        assert_eq!(cell(&frame, rect.x, rect.bottom() - 1).symbol, "╰");
+    }
+}
+
+#[test]
+fn rows_by_agent_switches_only_matching_agents_to_configured_card_rows() {
+    let mut state = card_state(SidebarCardStyle::Compact);
+    state
+        .config
+        .agents
+        .rows_by_agent
+        .insert("claude".into(), vec![vec![AgentSidebarToken::Workspace]]);
+    let frame = state.compose(106, 30).unwrap();
+    let kiro = state.hits.agents[0].0;
+    let claude = state.hits.agents[1].0;
+    assert!(card_line(&frame, kiro, kiro.y + 1).contains("◐ kiro"));
+    let claude_line = card_line(&frame, claude, claude.y + 1);
+    assert!(claude_line.contains("duo"), "{claude_line:?}");
+    assert!(!claude_line.contains("claude"), "{claude_line:?}");
+}
+
+#[test]
+fn state_badge_can_be_hidden_for_cards_and_plain_rows() {
+    for style in [
+        SidebarCardStyle::Compact,
+        SidebarCardStyle::Full,
+        SidebarCardStyle::Plain,
+    ] {
+        let mut state = card_state(style);
+        let shown = state.compose(106, 30).unwrap();
+        let rect = state.hits.agents[0].0;
+        let rows = (rect.y..rect.bottom())
+            .map(|y| card_line(&shown, rect, y))
+            .collect::<String>();
+        assert!(rows.contains("running"), "{style:?}: {rows:?}");
+
+        state.config.agents.state_badge = false;
+        let hidden = state.compose(106, 30).unwrap();
+        let rect = state.hits.agents[0].0;
+        let rows = (rect.y..rect.bottom())
+            .map(|y| card_line(&hidden, rect, y))
+            .collect::<String>();
+        assert!(!rows.contains("running"), "{style:?}: {rows:?}");
+        assert!(rows.contains("kiro"), "{style:?}: {rows:?}");
+        assert!(state
+            .hits
+            .agent_indicators
+            .iter()
+            .filter(|indicator| contains(rect, (indicator.rect.x, indicator.rect.y)))
+            .all(|indicator| indicator.spinner));
+    }
 }

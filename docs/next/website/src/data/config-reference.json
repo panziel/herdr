@@ -1118,7 +1118,7 @@
           "key": "ui.sidebar.agents.card_style",
           "type": "enum",
           "default": "\"plain\"",
-          "description": "Agent sidebar card style. plain keeps the token-template list with background-fill focus. compact draws a 3-row rounded card with the space name on the top border (with a left margin) and the status icon, agent name, · machine/tab context when shown, and right-aligned status text on the content row. full draws a 4-row rounded card with the location (machine, workspace, tab) on its own row. compact/full highlight the border for focus (accent) and mouse hover (theme.custom.hover_border) instead of filling the background, and use fixed content (ignoring ui.sidebar.agents.rows and rows_by_agent).",
+          "description": "Agent sidebar card style. plain keeps the token-template list with background-fill focus. compact draws a 3-row rounded card with the space name on the top border (with a left margin) and the status icon, agent name, · machine/tab context when shown, and right-aligned status text on the content row. full draws a 4-row rounded card with the location (machine, workspace, tab) on its own row. compact/full highlight the border for focus (accent) and mouse hover (theme.custom.hover_border) instead of filling the background. While ui.sidebar.agents.rows is unset and no rows_by_agent entry matches, cards use this fixed content; otherwise they render the configured token rows inside the border (compact keeps the space name on the top border) and grow to the row count plus two border lines.",
           "values": ["plain", "compact", "full"]
         },
         {
@@ -1128,10 +1128,16 @@
           "description": "Show built-in agent icons in the Agents panel (agent_icon token and card styles) and before pane border titles. Icons use Kitty graphics Unicode placeholders and appear only in kitty or Ghostty outside tmux and screen; other terminals render the same rows without icons. Set to false to hide them everywhere."
         },
         {
+          "key": "ui.sidebar.agents.state_badge",
+          "type": "boolean",
+          "default": "true",
+          "description": "Show the right-aligned status text (running, input, done, idle, unknown) on agent cards and on plain rows that contain only the agent name. Set to false to rely on the status icon. The state_text token is not affected."
+        },
+        {
           "key": "ui.sidebar.agents.rows",
           "type": "list of token rows",
           "default": "[[\"state_icon\", \"machine\", \"workspace\", \"tab\"], [\"agent_icon\", \"agent\"]]",
-          "description": "Default expanded Agent sidebar layout. Entries may be token strings or inline { token, fg, bold, dim, rules } style tables. Text-valued built-ins and $name metadata tokens accept up to 16 ordered rules using equals, contains, starts_with, gt, or lt; the first match overrides specified styles. Text conditions optionally accept ignore_case for ASCII matching; numeric conditions require full finite numbers. state_icon accepts fixed styles only; agent_icon accepts no rules and ignores styles. At most 16 rows and 16 tokens per row."
+          "description": "Default expanded Agent sidebar layout, also used inside compact/full cards when set. Entries may be token strings or inline { token, fg, bold, dim, rules } style tables. Text-valued built-ins and $name metadata tokens accept up to 16 ordered rules using equals, contains, starts_with, gt, or lt; the first match overrides specified styles. Text conditions optionally accept ignore_case for ASCII matching; numeric conditions require full finite numbers. state_icon accepts fixed styles only; agent_icon accepts no rules and ignores styles. At most 16 rows and 16 tokens per row."
         },
         {
           "key": "ui.sidebar.agents.rows_by_agent",

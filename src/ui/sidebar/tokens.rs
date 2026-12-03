@@ -450,14 +450,14 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
     fn missing_custom_tokens_elide_rows_and_separators() {
         let entry = entry();
         let config = AgentsSidebarConfig {
-            rows: vec![
+            rows: Some(vec![
                 vec![
                     AgentSidebarToken::StateIcon,
                     AgentSidebarToken::Custom("missing".into()),
                 ],
                 vec![AgentSidebarToken::Custom("missing".into())],
                 vec![AgentSidebarToken::Agent],
-            ],
+            ]),
             ..Default::default()
         };
 
@@ -480,10 +480,10 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
     fn machine_token_only_resolves_for_multi_machine_rows() {
         let entry = entry();
         let config = AgentsSidebarConfig {
-            rows: vec![vec![
+            rows: Some(vec![vec![
                 AgentSidebarToken::Machine,
                 AgentSidebarToken::Workspace,
-            ]],
+            ]]),
             ..Default::default()
         };
 
@@ -512,10 +512,10 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             .tokens
             .insert("summary".into(), "reviewing auth".into());
         let config = AgentsSidebarConfig {
-            rows: vec![vec![
+            rows: Some(vec![vec![
                 AgentSidebarToken::StateText,
                 AgentSidebarToken::Custom("summary".into()),
-            ]],
+            ]]),
             ..Default::default()
         };
 
@@ -537,11 +537,11 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
             .tokens
             .insert("terminal_title".into(), "custom title".into());
         let config = AgentsSidebarConfig {
-            rows: vec![vec![
+            rows: Some(vec![vec![
                 AgentSidebarToken::TerminalTitle,
                 AgentSidebarToken::TerminalTitleStripped,
                 AgentSidebarToken::Custom("terminal_title".into()),
-            ]],
+            ]]),
             ..Default::default()
         };
 
@@ -558,7 +558,7 @@ rows = [[{ token = "$load", rules = [{ lt = 50, hide = true }] }], ["workspace"]
     #[test]
     fn known_agent_override_replaces_default_rows() {
         let mut config = AgentsSidebarConfig {
-            rows: vec![vec![AgentSidebarToken::Workspace]],
+            rows: Some(vec![vec![AgentSidebarToken::Workspace]]),
             ..Default::default()
         };
         config

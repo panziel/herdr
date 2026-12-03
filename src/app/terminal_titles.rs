@@ -12,7 +12,9 @@ pub(crate) struct TerminalTitleChanges {
 impl App {
     pub(crate) fn terminal_title_sidebar_changed(&self, changes: &TerminalTitleChanges) -> bool {
         let config = &self.state.sidebar_agents;
-        std::iter::once(&config.rows)
+        config
+            .rows
+            .iter()
             .chain(config.rows_by_agent.values())
             .flatten()
             .flatten()
@@ -177,9 +179,9 @@ mod tests {
         app.state.workspaces = vec![Workspace::test_new("one")];
         app.state.active = Some(0);
         app.state.ensure_test_terminals();
-        app.state.sidebar_agents.rows = vec![vec![
+        app.state.sidebar_agents.rows = Some(vec![vec![
             crate::config::AgentSidebarToken::TerminalTitleStripped,
-        ]];
+        ]]);
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
         let terminal_id = app.state.workspaces[0]
             .terminal_id(pane_id)
@@ -208,7 +210,7 @@ mod tests {
             api_rx,
             event_hub,
         );
-        app.state.sidebar_agents.rows = vec![vec![crate::config::AgentSidebarToken::Agent]];
+        app.state.sidebar_agents.rows = Some(vec![vec![crate::config::AgentSidebarToken::Agent]]);
         app.state.sidebar_agents.rows_by_agent.insert(
             "claude".into(),
             vec![vec![

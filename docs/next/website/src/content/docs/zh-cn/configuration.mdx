@@ -369,6 +369,7 @@ status_indicators = "symbols"
 row_gap = 0
 card_style = "plain"
 icons = true
+state_badge = true
 rows = [
   ["state_icon", "machine", "workspace", "tab"],
   ["agent_icon", "agent"],
@@ -443,7 +444,9 @@ rows = [
 
 `card_style` 选择 Space 侧栏的卡片形状：`plain`（默认）保持上面的 token 模板列表，用背景填充表示选中；`compact` 把每个 Space 画成 3 行圆角卡片（名称占内容行，分支画在上边框并保留左边距，无分支时不画标题）；`full` 画 4 行圆角卡片、分支单独一行，无分支时退化为 3 行。缺少分支时不显示占位文字。`compact` 和 `full` 的选中/聚焦高亮是强调色的卡片边框而非背景填充，鼠标悬停未选中卡片时边框会像窗格悬停一样变色；内容固定（忽略 `rows` 模板），缩进的 worktree 子项渲染为独立卡片。
 
-`[ui.sidebar.agents]` 接受同样的 `card_style` 取值。`compact` 把每个智能体画成 3 行卡片：所属 space 名画在上边框（保留左边距），内容行是状态图标、智能体名称、` · ` 与机器/标签页上下文（显示时），状态文字右对齐；`full` 画 4 行卡片，位置（机器、工作区，以及显示时的标签页）单独一行。聚焦的智能体使用强调色边框，悬停其他卡片时边框变色。Agent 卡片同样忽略 `rows` 和 `rows_by_agent`；图标开启时，智能体图标画在状态图标与名称之间。所有样式下，状态文字（`running`、`input`、`done`、`idle`、`unknown`）只使用状态色，不带背景。
+`[ui.sidebar.agents]` 接受同样的 `card_style` 取值。`compact` 把每个智能体画成 3 行卡片：所属 space 名画在上边框（保留左边距），内容行是状态图标、智能体名称、` · ` 与机器/标签页上下文（显示时），状态文字右对齐；`full` 画 4 行卡片，位置（机器、工作区，以及显示时的标签页）单独一行。聚焦的智能体使用强调色边框，悬停其他卡片时边框变色。图标开启时，智能体图标画在状态图标与名称之间。以上固定内容只在未设置 `rows` 时使用。设置了 `rows`，或 `rows_by_agent` 中有匹配该智能体的条目时，`compact` 和 `full` 卡片改为在边框内按这些 token 行渲染，每个内层数组占一行，卡片高度为行数加上下两条边框。`compact` 仍把 space 名画在上边框，状态文字仍在第一行内容的右侧对齐。所有样式下，状态文字（`running`、`input`、`done`、`idle`、`unknown`）只使用状态色，不带背景。
+
+`state_badge` 控制上述右对齐的状态文字，默认 `true`。设为 `state_badge = false` 后，Agent 卡片和只含智能体名称的 plain 行都不再显示状态文字，只靠状态图标表示状态。`state_text` token 不受影响。
 
 `icons` 控制 Agents 面板和窗格边框中的内置智能体图标。窗格边框有足够空间时，正在运行的智能体图标显示在窗格标题之前。图标使用 Kitty 图形协议的 Unicode 占位符，只在外层终端是 kitty 或 Ghostty、且 Herdr 不在 tmux 或 screen 中运行时显示；其他终端显示同样的行，只是没有图标。设为 `icons = false` 可在所有终端中隐藏图标，重载配置后生效。单色品牌图标会随主题切换浅色或深色版本。图标来自 [LobeHub Icons](https://github.com/lobehub/lobe-icons)（MIT 许可），pi 图标取自 [pi.dev](https://pi.dev/press-kit) 标志（MIT 许可）。
 

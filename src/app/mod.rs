@@ -1932,10 +1932,10 @@ mod tests {
         assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
         assert_eq!(
             app.state.sidebar_agents.rows,
-            vec![vec![
+            Some(vec![vec![
                 crate::config::AgentSidebarToken::StateIcon,
                 crate::config::AgentSidebarToken::Custom("summary".into()),
-            ]]
+            ]])
         );
         assert_eq!(
             app.state.sidebar_agents.rows_by_agent["claude"],
@@ -1960,7 +1960,7 @@ mod tests {
             crate::config::ConfigReloadStatus::Applied
         );
         assert_eq!(
-            app.state.sidebar_agents.rows[0][0]
+            app.state.sidebar_agents.rows_for_agent(None)[0][0]
                 .style_for_value("90")
                 .unwrap()
                 .bold,

@@ -360,6 +360,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Built-in agent icons in the Agents panel and pane border titles, shown in kitty or Ghostty
 # (Kitty Unicode placeholders). Other terminals, tmux, and screen never show them. Set to false to hide them everywhere.
 # icons = true
+# Right-aligned status text on cards and agent-only plain rows. The status icon stays.
+# state_badge = true
+# Setting rows (or a matching rows_by_agent entry) also replaces the fixed compact/full card content.
 # rows = [["state_icon", "machine", "workspace", "tab"], ["agent_icon", "agent"]]
 # Optional canonical agent IDs replace the default rows for matching agents.
 # [ui.sidebar.agents.rows_by_agent]

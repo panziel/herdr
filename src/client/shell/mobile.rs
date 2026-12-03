@@ -621,11 +621,12 @@ fn render_close_button(buffer: &mut Buffer, area: Rect, palette: &Palette) {
 /// 卡片布局则直接复用侧栏的渲染函数，两边不各画一套。
 fn card_lines(
     width: u16,
+    height: u16,
     config: &ClientShellConfig,
     stale: bool,
     draw: impl FnOnce(&mut Buffer, Rect),
 ) -> Vec<Line<'static>> {
-    let area = Rect::new(0, 0, width, MOBILE_CARD_HEIGHT);
+    let area = Rect::new(0, 0, width, height);
     let mut scratch = Buffer::empty(area);
     draw(&mut scratch, area);
     if stale {
@@ -785,16 +786,24 @@ fn mobile_items(
                 continue;
             };
             card.focused &= endpoint.endpoint_id == active_endpoint_id;
-            let lines = card_lines(content_width, config, endpoint.stale(), |buffer, rect| {
-                super::agent_sidebar::render_agent_card(
-                    buffer,
-                    rect,
-                    &card,
-                    config,
-                    SidebarCardStyle::Compact,
-                    &mut ShellHitMap::default(),
-                );
-            });
+            let height = super::agent_sidebar::agent_row_lines(&card, SidebarCardStyle::Compact)
+                .min(u16::MAX as usize) as u16;
+            let lines = card_lines(
+                content_width,
+                height,
+                config,
+                endpoint.stale(),
+                |buffer, rect| {
+                    super::agent_sidebar::render_agent_card(
+                        buffer,
+                        rect,
+                        &card,
+                        config,
+                        SidebarCardStyle::Compact,
+                        &mut ShellHitMap::default(),
+                    );
+                },
+            );
             items.push(MobileItem::card(
                 lines,
                 palette.panel_bg,
@@ -821,21 +830,27 @@ fn mobile_items(
                 target.matches(endpoint.endpoint_id, &workspace.workspace_id)
             });
             let focused = endpoint.endpoint_id == active_endpoint_id && workspace.focused;
-            let lines = card_lines(content_width, config, endpoint.stale(), |buffer, rect| {
-                super::render::render_workspace_card(
-                    buffer,
-                    rect,
-                    workspace.agent_status,
-                    config.status_indicators,
-                    workspace,
-                    entry.indented,
-                    focused,
-                    selected,
-                    false,
-                    &config.palette,
-                    SidebarCardStyle::Compact,
-                );
-            });
+            let lines = card_lines(
+                content_width,
+                MOBILE_CARD_HEIGHT,
+                config,
+                endpoint.stale(),
+                |buffer, rect| {
+                    super::render::render_workspace_card(
+                        buffer,
+                        rect,
+                        workspace.agent_status,
+                        config.status_indicators,
+                        workspace,
+                        entry.indented,
+                        focused,
+                        selected,
+                        false,
+                        &config.palette,
+                        SidebarCardStyle::Compact,
+                    );
+                },
+            );
             items.push(MobileItem::card(
                 lines,
                 palette.panel_bg,
@@ -878,17 +893,23 @@ fn mobile_items(
                 })
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let lines = card_lines(content_width, config, false, |buffer, rect| {
-                render_tab_card(
-                    buffer,
-                    rect,
-                    &title,
-                    &label,
-                    tab.agent_status,
-                    tab.focused,
-                    config,
-                );
-            });
+            let lines = card_lines(
+                content_width,
+                MOBILE_CARD_HEIGHT,
+                config,
+                false,
+                |buffer, rect| {
+                    render_tab_card(
+                        buffer,
+                        rect,
+                        &title,
+                        &label,
+                        tab.agent_status,
+                        tab.focused,
+                        config,
+                    );
+                },
+            );
             items.push(MobileItem::card(
                 lines,
                 palette.panel_bg,
