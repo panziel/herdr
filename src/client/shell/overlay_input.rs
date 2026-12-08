@@ -981,12 +981,7 @@ impl ClientShellState {
                 tab_id,
                 auto_name,
                 original_name,
-            } => (!(trimmed.is_empty() || auto_name && trimmed == original_name)).then(|| {
-                crate::api::schema::Method::TabRename(crate::api::schema::TabRenameParams {
-                    tab_id,
-                    label: trimmed.to_owned(),
-                })
-            }),
+            } => self.tab_rename_method(tab_id, auto_name, &original_name, trimmed, outcome),
             ClientRenameTarget::Pane { pane_id } => Some(crate::api::schema::Method::PaneRename(
                 crate::api::schema::PaneRenameParams {
                     pane_id,
@@ -998,6 +993,37 @@ impl ClientShellState {
             self.push_endpoint_method(method, outcome);
         }
         outcome.repaint = true;
+    }
+
+    /// An empty label clears a custom tab name so the tab falls back to its
+    /// number. Servers without `TAB_LABEL_CLEAR_CAPABILITY` would store the
+    /// empty string as the name, so the request is not sent to them.
+    fn tab_rename_method(
+        &mut self,
+        tab_id: String,
+        auto_name: bool,
+        original_name: &str,
+        trimmed: &str,
+        outcome: &mut ClientShellInput,
+    ) -> Option<crate::api::schema::Method> {
+        if auto_name && (trimmed.is_empty() || trimmed == original_name) {
+            return None;
+        }
+        if trimmed.is_empty() && !self.active_endpoint_supports_tab_label_clear() {
+            outcome.repaint |= self.push_endpoint_notice(
+                ClientEndpointNoticeKind::Unsupported,
+                crate::protocol::endpoint::TAB_LABEL_CLEAR_CAPABILITY,
+                "Action unavailable",
+                "This server does not support clearing tab names yet. Update and restart it to enable this action.",
+            );
+            return None;
+        }
+        Some(crate::api::schema::Method::TabRename(
+            crate::api::schema::TabRenameParams {
+                tab_id,
+                label: trimmed.to_owned(),
+            },
+        ))
     }
 
     pub(super) fn request_workspace_close(

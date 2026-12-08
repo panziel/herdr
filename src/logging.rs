@@ -277,13 +277,14 @@ pub(crate) fn tab_closed(workspace_id: &str, tab_id: &str) {
     );
 }
 
-pub(crate) fn tab_renamed(workspace_id: &str, tab_id: &str) {
+pub(crate) fn tab_renamed(workspace_id: &str, tab_id: &str, cleared: bool) {
     tracing::info!(
         event = "tab.rename",
         subsystem = "tab",
         outcome = "ok",
         workspace_id,
         tab_id,
+        cleared,
         "tab renamed"
     );
 }

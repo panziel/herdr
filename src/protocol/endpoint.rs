@@ -31,6 +31,9 @@ pub const AGENT_VIEW_PROJECTION_CAPABILITY: &str = "agent_view_projection";
 pub const AGENT_VIEW_PROJECTION_KIND: &str = "endpoint.agent-view.v1";
 pub const AGENT_COMPLETIONS_CAPABILITY: &str = "agent_completions";
 pub const AGENT_COMPLETIONS_KIND: &str = "endpoint.agent-completions.v1";
+/// `tab.rename` treats an empty or whitespace-only label as clearing the custom
+/// name. Older servers store the empty string as the tab name instead.
+pub const TAB_LABEL_CLEAR_CAPABILITY: &str = "tab_label_clear";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointAgentCompletions {
@@ -174,6 +177,7 @@ impl EndpointServerWelcome {
                 HEALTH_CHECK_CAPABILITY.into(),
                 AGENT_VIEW_PROJECTION_CAPABILITY.into(),
                 AGENT_COMPLETIONS_CAPABILITY.into(),
+                TAB_LABEL_CLEAR_CAPABILITY.into(),
             ],
             error: None,
         }
@@ -385,6 +389,7 @@ mod tests {
                 HEALTH_CHECK_CAPABILITY.to_string(),
                 AGENT_VIEW_PROJECTION_CAPABILITY.to_string(),
                 AGENT_COMPLETIONS_CAPABILITY.to_string(),
+                TAB_LABEL_CLEAR_CAPABILITY.to_string(),
             ]
         );
     }

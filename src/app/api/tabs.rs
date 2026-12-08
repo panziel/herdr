@@ -110,7 +110,7 @@ impl App {
                         .and_then(|ws| ws.tabs.get_mut(tab_idx))
                     {
                         tab.set_custom_name(label);
-                        crate::logging::tab_renamed(&workspace_id, &tab_id);
+                        crate::logging::tab_renamed(&workspace_id, &tab_id, false);
                     }
                 }
                 if focus {
@@ -155,18 +155,23 @@ impl App {
         else {
             return tab_not_found(id, &params.tab_id);
         };
-        tab.set_custom_name(params.label.clone());
-        crate::logging::tab_renamed(&workspace_id, &tab_id);
+        let cleared = params.label.trim().is_empty();
+        if cleared {
+            tab.clear_custom_name();
+        } else {
+            tab.set_custom_name(params.label);
+        }
+        crate::logging::tab_renamed(&workspace_id, &tab_id, cleared);
         self.schedule_session_save();
+        let tab = self.tab_info(ws_idx, tab_idx).unwrap();
         self.emit_event(EventEnvelope {
             event: EventKind::TabRenamed,
             data: EventData::TabRenamed {
                 tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
                 workspace_id: self.public_workspace_id(ws_idx),
-                label: params.label,
+                label: tab.label.clone(),
             },
         });
-        let tab = self.tab_info(ws_idx, tab_idx).unwrap();
 
         encode_success(id, ResponseResult::TabInfo { tab })
     }
@@ -379,6 +384,57 @@ mod tests {
             } if closed_workspace_id == &workspace_id
                 && workspace.workspace_id == workspace_id
         ));
+    }
+
+    #[test]
+    fn api_tab_rename_with_blank_label_restores_auto_name() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        let mut workspace = Workspace::test_new("tabs");
+        workspace.test_add_tab(None);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let tab_id = app.public_tab_id(0, 1).unwrap();
+        let rename = |app: &mut App, label: &str| {
+            let response = app.handle_tab_rename(
+                "req".into(),
+                TabRenameParams {
+                    tab_id: tab_id.clone(),
+                    label: label.into(),
+                },
+            );
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::TabInfo { tab } = success.result else {
+                panic!("expected tab info");
+            };
+            tab.label
+        };
+
+        assert_eq!(rename(&mut app, "review"), "review");
+        assert_eq!(
+            app.state.workspaces[0].tabs[1].custom_name.as_deref(),
+            Some("review")
+        );
+        assert_eq!(rename(&mut app, "  "), "2");
+        assert!(app.state.workspaces[0].tabs[1].is_auto_named());
+
+        let labels = event_hub
+            .events_after(0)
+            .into_iter()
+            .filter_map(|(_, event)| match event.data {
+                EventData::TabRenamed { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["review", "2"]);
     }
 
     #[test]

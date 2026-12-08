@@ -348,6 +348,47 @@ fn all_naming_targets_preserve_submission_and_empty_semantics() {
 }
 
 #[test]
+fn blank_rename_of_custom_tab_clears_name_only_when_server_supports_it() {
+    use crate::api::schema::Method;
+    for supported in [true, false] {
+        let mut state = shell(3);
+        let endpoint_id = state.active_endpoint_id.clone();
+        state.set_endpoint_tab_label_clear_supported(&endpoint_id, supported);
+        let Some(ClientShellOverlay::Rename(rename)) = state.overlay.as_mut() else {
+            panic!("rename overlay");
+        };
+        let ClientRenameTarget::Tab { auto_name, .. } = &mut rename.target else {
+            panic!("tab rename target");
+        };
+        *auto_name = false;
+        *editor(&mut state) = TextEditor::from("  ");
+
+        let result = press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+
+        assert!(state.overlay.is_none());
+        if supported {
+            let [ClientShellAction::Endpoint { request, .. }] = &result.actions[..] else {
+                panic!("expected tab rename request");
+            };
+            let Method::TabRename(params) = &request.method else {
+                panic!("wrong method");
+            };
+            assert_eq!(params.label, "");
+            assert!(state.visible_endpoint_notice.is_none());
+        } else {
+            assert!(result.actions.is_empty());
+            assert_eq!(
+                state
+                    .visible_endpoint_notice
+                    .as_ref()
+                    .map(|n| n.key.code.as_str()),
+                Some(crate::protocol::endpoint::TAB_LABEL_CLEAR_CAPABILITY)
+            );
+        }
+    }
+}
+
+#[test]
 fn copy_search_owns_prefix_but_parked_prompt_does_not_steal_input() {
     let mut state = shell(9);
     *editor(&mut state) = TextEditor::from("ab");
