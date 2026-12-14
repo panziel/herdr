@@ -550,6 +550,7 @@ pub(super) enum ClientContextMenuAction {
     MoveToTab,
     /// Index into the tab choices of a `PaneMoveTab` menu.
     MoveToTabChoice(usize),
+    MoveToNewTab,
 }
 
 #[derive(Debug)]
@@ -579,7 +580,7 @@ pub(super) enum ClientContextMenuTarget {
     },
     PaneMoveTab {
         pane_id: String,
-        tabs: Vec<super::pane_move::PaneMoveTabChoice>,
+        targets: super::pane_move::PaneMoveTargets,
     },
 }
 

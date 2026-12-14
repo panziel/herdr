@@ -106,14 +106,22 @@ impl ClientContextMenuOverlay {
                 ]);
                 items
             }
-            ClientContextMenuTarget::PaneMoveTab { tabs, .. } => tabs
-                .iter()
-                .enumerate()
-                .map(|(index, tab)| ClientContextMenuItem {
-                    label: tab.label.clone().into(),
-                    action: Action::MoveToTabChoice(index),
-                })
-                .collect(),
+            ClientContextMenuTarget::PaneMoveTab { targets, .. } => {
+                let mut items: Vec<_> = targets
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tab)| ClientContextMenuItem {
+                        label: tab.label.clone().into(),
+                        action: Action::MoveToTabChoice(index),
+                    })
+                    .collect();
+                if targets.new_tab {
+                    // The "+" sets this apart from tab names, which users choose freely.
+                    items.push(item("+ New tab", Action::MoveToNewTab));
+                }
+                items
+            }
         }
     }
 }
@@ -194,7 +202,7 @@ impl ClientShellState {
             .filter(|candidate| candidate.tab_id == pane.tab_id && candidate.floating.is_none())
             .count()
             > 1;
-        let can_move_to_tab = !self.pane_move_tab_choices(&pane_id).is_empty();
+        let can_move_to_tab = !self.pane_move_targets(&pane_id).is_empty();
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Pane {
                 pane_id,
@@ -266,13 +274,17 @@ impl ClientShellState {
                 action,
                 outcome,
             ),
-            ClientContextMenuTarget::PaneMoveTab { pane_id, tabs } => {
-                if let ClientContextMenuAction::MoveToTabChoice(index) = action {
-                    if let Some(choice) = tabs.into_iter().nth(index) {
+            ClientContextMenuTarget::PaneMoveTab { pane_id, targets } => match action {
+                ClientContextMenuAction::MoveToTabChoice(index) => {
+                    if let Some(choice) = targets.tabs.into_iter().nth(index) {
                         self.request_pane_move_to_tab(pane_id, choice.tab_id, outcome);
                     }
                 }
-            }
+                ClientContextMenuAction::MoveToNewTab => {
+                    self.request_pane_move_to_new_tab(pane_id, outcome);
+                }
+                _ => {}
+            },
         }
         outcome.repaint = true;
     }

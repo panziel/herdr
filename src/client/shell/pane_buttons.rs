@@ -1,4 +1,4 @@
-// 窗格边框按钮（pane border buttons）：顶部边框右端的「移到其他标签页」「缩放切换」「关闭」。
+// 窗格边框按钮（pane border buttons）：顶部边框右端的「移到其他标签页或新标签页」「缩放切换」「关闭」。
 // 按钮在客户端合成帧时写进服务端画好的边框行，绘制与命中区域出自同一份布局，
 // 所以无论服务端版本如何，画出来的按钮都点得到，点得到的位置也一定画了按钮。
 use super::*;
@@ -41,17 +41,13 @@ fn pane_buttons(
     let Some(tab) = snapshot.tabs.iter().find(|tab| tab.tab_id == pane.tab_id) else {
         return Vec::new();
     };
-    let has_other_tab = snapshot
-        .tabs
-        .iter()
-        .any(|other| other.workspace_id == tab.workspace_id && other.tab_id != tab.tab_id);
     let tab_pane_count = snapshot
         .panes
         .iter()
         .filter(|other| other.tab_id == tab.tab_id)
         .count();
     let mut buttons = Vec::with_capacity(3);
-    if has_other_tab {
+    if super::pane_move::pane_has_move_target(snapshot, pane) {
         buttons.push(PaneButtonAction::MoveToTab);
     }
     if tab_pane_count > 1 {

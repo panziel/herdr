@@ -284,7 +284,10 @@ fn move_button_lists_other_tabs_and_moves_the_pane() {
     let target = button(&state, "pane_1", PaneButtonAction::MoveToTab);
     let open = click(&mut state, target);
     assert!(methods(&open).is_empty());
-    assert_eq!(context_menu_labels(&state), vec!["build".to_owned()]);
+    assert_eq!(
+        context_menu_labels(&state),
+        vec!["build".to_owned(), "+ New tab".to_owned()]
+    );
 
     state.compose(106, 20).expect("move menu");
     let choice = state.hits.context_menu_rows[0].0;
@@ -307,7 +310,10 @@ fn pane_menu_moves_the_pane_to_a_chosen_tab() {
     let mut outcome = ClientShellInput::default();
     state.activate_context_menu_item(index, &mut outcome);
     assert!(methods(&outcome).is_empty());
-    assert_eq!(context_menu_labels(&state), vec!["build".to_owned()]);
+    assert_eq!(
+        context_menu_labels(&state),
+        vec!["build".to_owned(), "+ New tab".to_owned()]
+    );
 
     let mut outcome = ClientShellInput::default();
     state.activate_context_menu_item(0, &mut outcome);
@@ -318,15 +324,73 @@ fn pane_menu_moves_the_pane_to_a_chosen_tab() {
 }
 
 #[test]
-fn pane_menu_hides_move_when_the_workspace_has_one_tab() {
+fn pane_menu_hides_move_for_the_only_pane_of_the_only_tab() {
     let mut projected = two_tab_snapshot();
     projected.tabs.truncate(1);
-    projected.panes.truncate(2);
+    projected.panes.truncate(1);
     let mut state = state_with(projected, " shell ");
     state.open_pane_context_menu("pane_1".into(), 2, 2);
     assert!(!context_menu_labels(&state)
         .iter()
         .any(|label| label == "Move to tab..."));
+}
+
+fn assert_moves_pane_to_new_tab(method: &crate::api::schema::Method, pane_id: &str) {
+    let crate::api::schema::Method::PaneMove(params) = method else {
+        panic!("expected pane.move, got {method:?}");
+    };
+    assert_eq!(params.pane_id, pane_id);
+    assert!(params.focus);
+    assert_eq!(
+        params.destination,
+        crate::api::schema::PaneMoveDestination::NewTab {
+            workspace_id: Some("ws_1".into()),
+            label: None,
+        }
+    );
+}
+
+#[test]
+fn move_menu_offers_a_new_tab_when_the_workspace_has_one_tab() {
+    use super::super::pane_buttons::PaneButtonAction;
+
+    let mut projected = two_tab_snapshot();
+    projected.tabs.truncate(1);
+    projected.panes.truncate(2);
+    let mut state = state_with(projected, " shell ");
+    let target = button(&state, "pane_1", PaneButtonAction::MoveToTab);
+    click(&mut state, target);
+    assert_eq!(context_menu_labels(&state), vec!["+ New tab".to_owned()]);
+
+    let mut outcome = ClientShellInput::default();
+    state.activate_context_menu_item(0, &mut outcome);
+    let [method] = methods(&outcome)[..] else {
+        panic!("one pane.move request");
+    };
+    assert_moves_pane_to_new_tab(method, "pane_1");
+    assert!(state.overlay.is_none());
+}
+
+#[test]
+fn move_menu_omits_a_new_tab_for_the_only_pane_of_its_tab() {
+    let mut state = state_with(two_tab_snapshot(), " shell ");
+    state.open_pane_move_menu("pane_3".into(), 2, 2);
+    assert_eq!(context_menu_labels(&state), vec!["Tab #1".to_owned()]);
+}
+
+#[test]
+fn moving_to_a_new_tab_unzooms_the_source_tab_first() {
+    let mut projected = two_tab_snapshot();
+    projected.tabs[0].zoomed = true;
+    let mut state = state_with(projected, " shell ");
+    let mut outcome = ClientShellInput::default();
+    state.request_pane_move_to_new_tab("pane_1".into(), &mut outcome);
+    let [crate::api::schema::Method::PaneZoom(unzoom), moved] = methods(&outcome)[..] else {
+        panic!("unzoom the source tab, then move");
+    };
+    assert_eq!(unzoom.pane_id.as_deref(), Some("pane_1"));
+    assert_eq!(unzoom.mode, crate::api::schema::PaneZoomMode::Off);
+    assert_moves_pane_to_new_tab(moved, "pane_1");
 }
 
 #[test]

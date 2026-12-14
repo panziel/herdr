@@ -1,6 +1,7 @@
-// 把窗格移到同一工作区的另一个标签页（move pane to tab）：右键菜单、边框按钮和
-// 拖到标签栏三个入口共用这里的候选列表与请求逻辑。
+// 把窗格移到同一工作区的另一个标签页或新标签页（move pane to tab）：右键菜单、
+// 边框按钮和拖到标签栏三个入口共用这里的候选列表与请求逻辑。
 use super::*;
+use crate::protocol::ClientShellPane;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PaneMoveTabChoice {
@@ -8,33 +9,73 @@ pub(super) struct PaneMoveTabChoice {
     pub(super) label: String,
 }
 
-impl ClientShellState {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PaneMoveTargets {
     /// Tabs of the pane's workspace other than its own, in tab bar order.
-    pub(super) fn pane_move_tab_choices(&self, pane_id: &str) -> Vec<PaneMoveTabChoice> {
-        let Some(snapshot) = self.snapshot.as_deref() else {
-            return Vec::new();
-        };
-        let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
-            return Vec::new();
-        };
-        snapshot
-            .tabs
-            .iter()
-            .filter(|tab| tab.workspace_id == pane.workspace_id && tab.tab_id != pane.tab_id)
-            .map(|tab| PaneMoveTabChoice {
-                tab_id: tab.tab_id.clone(),
-                label: super::render::tab_label(tab),
-            })
-            .collect()
+    pub(super) tabs: Vec<PaneMoveTabChoice>,
+    /// Moving the only pane of a tab into a new tab would just recreate it.
+    pub(super) new_tab: bool,
+}
+
+impl PaneMoveTargets {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tabs.is_empty() && !self.new_tab
+    }
+}
+
+pub(super) fn pane_move_targets(snapshot: &ClientShellSnapshot, pane_id: &str) -> PaneMoveTargets {
+    let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
+        return PaneMoveTargets::default();
+    };
+    let tabs = other_tabs(snapshot, pane)
+        .map(|tab| PaneMoveTabChoice {
+            tab_id: tab.tab_id.clone(),
+            label: super::render::tab_label(tab),
+        })
+        .collect();
+    PaneMoveTargets {
+        tabs,
+        new_tab: tab_has_other_panes(snapshot, pane),
+    }
+}
+
+/// Allocation-free `!pane_move_targets(..).is_empty()` for per-pane render paths.
+pub(super) fn pane_has_move_target(snapshot: &ClientShellSnapshot, pane: &ClientShellPane) -> bool {
+    tab_has_other_panes(snapshot, pane) || other_tabs(snapshot, pane).next().is_some()
+}
+
+fn other_tabs<'a>(
+    snapshot: &'a ClientShellSnapshot,
+    pane: &'a ClientShellPane,
+) -> impl Iterator<Item = &'a ClientShellTab> {
+    snapshot
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == pane.workspace_id && tab.tab_id != pane.tab_id)
+}
+
+fn tab_has_other_panes(snapshot: &ClientShellSnapshot, pane: &ClientShellPane) -> bool {
+    snapshot
+        .panes
+        .iter()
+        .any(|other| other.tab_id == pane.tab_id && other.pane_id != pane.pane_id)
+}
+
+impl ClientShellState {
+    pub(super) fn pane_move_targets(&self, pane_id: &str) -> PaneMoveTargets {
+        self.snapshot
+            .as_deref()
+            .map(|snapshot| pane_move_targets(snapshot, pane_id))
+            .unwrap_or_default()
     }
 
     pub(super) fn open_pane_move_menu(&mut self, pane_id: String, x: u16, y: u16) {
-        let tabs = self.pane_move_tab_choices(&pane_id);
-        if tabs.is_empty() {
+        let targets = self.pane_move_targets(&pane_id);
+        if targets.is_empty() {
             return;
         }
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
-            target: ClientContextMenuTarget::PaneMoveTab { pane_id, tabs },
+            target: ClientContextMenuTarget::PaneMoveTab { pane_id, targets },
             x,
             y,
             highlighted: 0,
@@ -118,6 +159,57 @@ impl ClientShellState {
         );
     }
 
+    /// The server leaves a zoomed source tab unchanged on `pane.move`, so it is
+    /// unzoomed first.
+    pub(super) fn request_pane_move_to_new_tab(
+        &mut self,
+        pane_id: String,
+        outcome: &mut ClientShellInput,
+    ) {
+        use crate::api::schema::{
+            Method, PaneMoveDestination, PaneMoveParams, PaneZoomMode, PaneZoomParams,
+        };
+
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
+            return;
+        };
+        let workspace_id = pane.workspace_id.clone();
+        let source_zoomed = snapshot
+            .tabs
+            .iter()
+            .any(|tab| tab.tab_id == pane.tab_id && tab.zoomed);
+        tracing::info!(
+            pane = %pane_id,
+            from_tab = %pane.tab_id,
+            workspace = %workspace_id,
+            unzoom = source_zoomed,
+            "requesting pane move to new tab"
+        );
+        if source_zoomed {
+            self.push_endpoint_method(
+                Method::PaneZoom(PaneZoomParams {
+                    pane_id: Some(pane_id.clone()),
+                    mode: PaneZoomMode::Off,
+                }),
+                outcome,
+            );
+        }
+        self.push_endpoint_method(
+            Method::PaneMove(PaneMoveParams {
+                pane_id,
+                destination: PaneMoveDestination::NewTab {
+                    workspace_id: Some(workspace_id),
+                    label: None,
+                },
+                focus: true,
+            }),
+            outcome,
+        );
+    }
+
     /// Tab of the tab bar under `point` that `pane_id` can be dropped into.
     pub(super) fn pane_drop_tab_at(&self, pane_id: &str, point: (u16, u16)) -> Option<String> {
         let tab_id = self
@@ -126,7 +218,8 @@ impl ClientShellState {
             .iter()
             .find(|(rect, _)| contains(*rect, point))
             .map(|(_, tab_id)| tab_id)?;
-        self.pane_move_tab_choices(pane_id)
+        self.pane_move_targets(pane_id)
+            .tabs
             .into_iter()
             .find(|choice| &choice.tab_id == tab_id)
             .map(|choice| choice.tab_id)
