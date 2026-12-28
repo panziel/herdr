@@ -2646,6 +2646,14 @@ impl PaneRuntime {
         if client.hello_info().supports_size_control() {
             params.size_control = Some(true);
         }
+        if params.display.is_none() {
+            if let Some(cell) = crate::terminal::active_host_cell_size() {
+                params.display = Some(herdr_core_client::DisplayFacts {
+                    cell: Some(cell),
+                    ..Default::default()
+                });
+            }
+        }
         let stream = client
             .terminal_attach(params)
             .await
@@ -2684,6 +2692,14 @@ impl PaneRuntime {
         let cols = cols.max(MIN_PANE_COLS);
         if run_params.size.is_none() {
             run_params.size = Some(herdr_core_client::InitialSize { cols, rows });
+        }
+        if run_params.display.is_none() {
+            if let Some(cell) = crate::terminal::active_host_cell_size() {
+                run_params.display = Some(herdr_core_client::DisplayFacts {
+                    cell: Some(cell),
+                    ..Default::default()
+                });
+            }
         }
         let created = client
             .terminal_run(&run_params)

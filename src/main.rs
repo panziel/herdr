@@ -15,6 +15,7 @@ mod agent_resume;
 mod agent_view_eval;
 mod api;
 mod app;
+mod app_layout_doc;
 mod build_info;
 mod checksum;
 mod cli;
@@ -897,7 +898,7 @@ fn main() -> io::Result<()> {
         println!("  --hc-session <name> Connect to a specific herdr-core session");
         println!("  --control-socket <path>");
         println!("                      Listen for `herdr ls|do` on a custom socket path");
-        println!("  --layout-doc <name> Use a custom herdr-core layout doc (default: herdr-tui)");
+        println!("  --layout-doc <name> Use a custom herdr-core layout doc (default: herdr-app)");
         println!("  --legacy            Launch the legacy background-daemon mode");
         println!("  --default-config    Print default configuration and exit");
         println!("  --skill             Print the agent skill file and exit");

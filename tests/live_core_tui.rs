@@ -263,7 +263,16 @@ fn wait_for_path_removed(path: &Path, timeout: Duration) {
     }
 }
 
-fn send_detach(writer: &mut (dyn Write + Send)) {
+fn wait_for_pty_rendered(output_bytes: &AtomicUsize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while output_bytes.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "等待 TUI 首帧 PTY 输出超时");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn send_detach(writer: &mut (dyn Write + Send), output_bytes: &AtomicUsize) {
+    wait_for_pty_rendered(output_bytes, Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(300));
     writer.write_all(b"\x02").unwrap();
     writer.flush().unwrap();
@@ -283,7 +292,7 @@ fn live_single_process_core_tui_pty_smoke() {
         child: mut child1,
         writer: mut writer1,
         drain: drain1,
-        ..
+        output_bytes: bytes1,
     } = env.spawn_tui_in_pty();
     let ls1 = env.wait_for_ls(Duration::from_secs(15));
     let addrs1 = collect_pane_terminals(&ls1);
@@ -337,12 +346,7 @@ fn live_single_process_core_tui_pty_smoke() {
     }
 
     // 3. 发送默认 detach 快捷键 Ctrl+B q 退出 TUI
-    std::thread::sleep(Duration::from_millis(300));
-    writer1.write_all(b"\x02").unwrap();
-    writer1.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    writer1.write_all(b"q").unwrap();
-    writer1.flush().unwrap();
+    send_detach(writer1.as_mut(), bytes1.as_ref());
 
     let status1 = wait_for_exit(child1.as_mut(), Duration::from_secs(10))
         .expect("首次 herdr tui 应在收到 Ctrl+B q 后退出");
@@ -368,7 +372,7 @@ fn live_single_process_core_tui_pty_smoke() {
         child: mut child2,
         writer: mut writer2,
         drain: drain2,
-        ..
+        output_bytes: bytes2,
     } = env.spawn_tui_in_pty();
     let ls3 = env.wait_for_ls(Duration::from_secs(15));
     let addrs3 = collect_pane_terminals(&ls3);
@@ -415,12 +419,7 @@ fn live_single_process_core_tui_pty_smoke() {
         addrs2[1]
     );
 
-    std::thread::sleep(Duration::from_millis(300));
-    writer2.write_all(b"\x02").unwrap();
-    writer2.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    writer2.write_all(b"q").unwrap();
-    writer2.flush().unwrap();
+    send_detach(writer2.as_mut(), bytes2.as_ref());
 
     let status2 = wait_for_exit(child2.as_mut(), Duration::from_secs(10))
         .expect("第二次 herdr tui 应在收到 Ctrl+B q 后退出");
@@ -440,7 +439,7 @@ fn live_core_tui_multi_window_shared_attach_smoke() {
         child: mut child1,
         writer: mut writer1,
         drain: drain1,
-        ..
+        output_bytes: bytes1,
     } = env.spawn_tui_in_pty_with_doc("shared-doc");
     let ls1 = env.wait_for_ls(Duration::from_secs(15));
     let addrs1 = collect_pane_terminals(&ls1);
@@ -495,7 +494,7 @@ fn live_core_tui_multi_window_shared_attach_smoke() {
     assert_eq!(addrs2.len(), 2, "分屏后应有 2 个终端，实际 ls: {ls2}");
 
     // 4. detach 窗口 1，窗口 2 与宿主应继续存活且保持 2 个终端
-    send_detach(writer1.as_mut());
+    send_detach(writer1.as_mut(), bytes1.as_ref());
     let status1 =
         wait_for_exit(child1.as_mut(), Duration::from_secs(10)).expect("窗口 1 应在 detach 后退出");
     assert!(status1.success(), "窗口 1 退出状态异常: {status1:?}");
@@ -515,7 +514,7 @@ fn live_core_tui_multi_window_shared_attach_smoke() {
     );
 
     // 5. detach 窗口 2，宿主应刷盘并清理控制 socket 和客户端 socket，底层终端依然存活
-    send_detach(writer2.as_mut());
+    send_detach(writer2.as_mut(), bytes2.as_ref());
     let status2 =
         wait_for_exit(child2.as_mut(), Duration::from_secs(10)).expect("窗口 2 应在 detach 后退出");
     assert!(status2.success(), "窗口 2 退出状态异常: {status2:?}");
@@ -540,7 +539,7 @@ fn live_core_tui_multi_window_shared_attach_smoke() {
         child: mut child3,
         writer: mut writer3,
         drain: drain3,
-        ..
+        output_bytes: bytes3,
     } = env.spawn_tui_in_pty_with_doc("shared-doc");
     let ls3 = env.wait_for_ls(Duration::from_secs(15));
     assert_eq!(
@@ -548,12 +547,267 @@ fn live_core_tui_multi_window_shared_attach_smoke() {
         addrs2,
         "重开窗口 3 应恢复完全相同的 2 个终端地址，实际 ls: {ls3}"
     );
-    send_detach(writer3.as_mut());
+    send_detach(writer3.as_mut(), bytes3.as_ref());
     let status3 =
         wait_for_exit(child3.as_mut(), Duration::from_secs(10)).expect("窗口 3 应在 detach 后退出");
     assert!(status3.success(), "窗口 3 退出状态异常: {status3:?}");
     drop(writer3);
     let _ = drain3.join();
+    wait_for_path_removed(&env.sock, Duration::from_secs(5));
+    wait_for_path_removed(&env.client_sock(), Duration::from_secs(5));
+}
+
+fn hc_rpc_call(env: &IsolatedEnv, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let mut conn = env
+        .hc_cmd()
+        .arg("connect")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = conn.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"version":"0.1.23","features":[]}}}}"#
+        )
+        .unwrap();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params,
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = conn.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.contains(r#""id":2"#))
+        .unwrap_or_else(|| panic!("RPC {method} 未返回 id:2，stdout={stdout}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn wait_for_ls_addresses(env: &IsolatedEnv, expected: &[String], timeout: Duration) {
+    let mut want = expected.to_vec();
+    want.sort();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ls = env.wait_for_ls(Duration::from_secs(3));
+        let got = collect_pane_terminals(&ls);
+        if got == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 herdr ls 同步为 {want:?} 超时，最后状态: {got:?}, ls={ls}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_doc_terminal_count(
+    env: &IsolatedEnv,
+    doc_name: &str,
+    expected_count: usize,
+    timeout: Duration,
+) -> (serde_json::Value, u64) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = hc_rpc_call(env, "doc.get", serde_json::json!({ "name": doc_name }));
+        let value = resp["result"]["value"].clone();
+        let version = resp["result"]["version"].as_u64().unwrap_or(0);
+        let text = value.to_string();
+        let count = text.matches("\"terminal\"").count();
+        if count == expected_count {
+            return (value, version);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待文档 {doc_name} 终端数量变为 {expected_count} 超时，最后数量={count}，value={value}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn live_core_tui_shared_herdr_app_doc_sync_smoke() {
+    let Some(env) = IsolatedEnv::new() else {
+        return;
+    };
+
+    // 1. 启动窗口并验证写入标准 herdr-app 共享文档格式
+    let SpawnedTui {
+        child: mut child1,
+        writer: mut writer1,
+        drain: drain1,
+        output_bytes: bytes1,
+    } = env.spawn_tui_in_pty_with_doc("herdr-app");
+    let ls1 = env.wait_for_ls(Duration::from_secs(15));
+    let addrs1 = collect_pane_terminals(&ls1);
+    assert_eq!(addrs1.len(), 1, "首次启动应有 1 个终端，实际 ls: {ls1}");
+    let addr1 = addrs1[0].clone();
+
+    let (mut doc_val, doc_ver) =
+        wait_for_doc_terminal_count(&env, "herdr-app", 1, Duration::from_secs(5));
+    assert!(
+        doc_val["spaces"].is_array(),
+        "herdr-app 应包含 spaces 数组: {doc_val}"
+    );
+    assert!(
+        doc_val["spaces"][0]["tabs"][0]["root"]["type"].as_str() == Some("row"),
+        "herdr-app root.type 应为 row: {doc_val}"
+    );
+
+    // 2. 外部模拟 herdr-app：新建 t2 并连同未知字段 color=teal 写入共享文档
+    let run_out = env
+        .hc_cmd()
+        .args(["run", "--bg", "--json", "--", "sh", "-c", "sleep 60"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "hc run 失败: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_json: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let addr2 = run_json["address"].as_str().unwrap().to_owned();
+
+    doc_val["spaces"][0]["color"] = serde_json::json!("teal");
+    doc_val["spaces"][0]["tabs"][0]["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "p_ext_2",
+            "type": "block",
+            "size": { "weight": 1.0 },
+            "content": { "terminal": addr2 }
+        }));
+    let set_resp = hc_rpc_call(
+        &env,
+        "doc.set",
+        serde_json::json!({
+            "name": "herdr-app",
+            "version": doc_ver,
+            "value": doc_val,
+        }),
+    );
+    assert!(
+        set_resp["result"]["version"].is_u64(),
+        "doc.set 失败: {set_resp}"
+    );
+
+    // 运行中的 herdr 应收到 DocChanged 后实时出现 t2
+    wait_for_ls_addresses(
+        &env,
+        &[addr1.clone(), addr2.clone()],
+        Duration::from_secs(8),
+    );
+
+    // 3. TUI 侧分屏新增第 3 个终端，验证共享文档变为 3 个终端且保留 color=teal
+    let split_out = env
+        .herdr_cmd()
+        .args([
+            "do",
+            "pane.split",
+            "--control-socket",
+            &env.sock.to_string_lossy(),
+            "--direction",
+            "right",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        split_out.status.success(),
+        "pane.split 失败: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+    let ls_after_split = env.wait_for_ls(Duration::from_secs(5));
+    let addrs_after_split = collect_pane_terminals(&ls_after_split);
+    assert_eq!(
+        addrs_after_split.len(),
+        3,
+        "分屏后应有 3 个终端: {ls_after_split}"
+    );
+
+    let (doc_after_split, doc_ver2) =
+        wait_for_doc_terminal_count(&env, "herdr-app", 3, Duration::from_secs(8));
+    assert_eq!(
+        doc_after_split["spaces"][0]["color"].as_str(),
+        Some("teal"),
+        "TUI 写回共享文档时必须保留未知字段 color=teal: {doc_after_split}"
+    );
+
+    // 4. 外部模拟 herdr-app 移除 t2：TUI 应实时移除 t2，且 t2 在 hc 中保持存活（仅 detach）
+    let mut trimmed = doc_after_split;
+    fn strip_terminal(node: &mut Value, target: &str) {
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            children.retain(|c| {
+                c.get("content")
+                    .and_then(|ct| ct.get("terminal"))
+                    .and_then(Value::as_str)
+                    != Some(target)
+            });
+            for child in children {
+                strip_terminal(child, target);
+            }
+        }
+    }
+    strip_terminal(&mut trimmed["spaces"][0]["tabs"][0]["root"], &addr2);
+    let rm_resp = hc_rpc_call(
+        &env,
+        "doc.set",
+        serde_json::json!({
+            "name": "herdr-app",
+            "version": doc_ver2,
+            "value": trimmed,
+        }),
+    );
+    assert!(
+        rm_resp["result"]["version"].is_u64(),
+        "移除 t2 的 doc.set 失败: {rm_resp}"
+    );
+
+    let expected_remaining: Vec<String> = addrs_after_split
+        .iter()
+        .filter(|a| *a != &addr2)
+        .cloned()
+        .collect();
+    wait_for_ls_addresses(&env, &expected_remaining, Duration::from_secs(8));
+
+    let hc_live = env.hc_live_terminals();
+    assert!(
+        hc_live
+            .iter()
+            .any(|t| t["address"].as_str() == Some(addr2.as_str())),
+        "从共享文档移除 t2 后只能 detach，t2 必须在 hc 中继续存活: {hc_live:?}"
+    );
+
+    // 5. 退出并重启，验证从共享文档 + sidecar 恢复完全相同的剩余终端
+    send_detach(writer1.as_mut(), bytes1.as_ref());
+    let status1 =
+        wait_for_exit(child1.as_mut(), Duration::from_secs(10)).expect("窗口 1 应在 detach 后退出");
+    assert!(status1.success());
+    drop(writer1);
+    let _ = drain1.join();
+    wait_for_path_removed(&env.sock, Duration::from_secs(5));
+    wait_for_path_removed(&env.client_sock(), Duration::from_secs(5));
+
+    let SpawnedTui {
+        child: mut child2,
+        writer: mut writer2,
+        drain: drain2,
+        output_bytes: bytes2,
+    } = env.spawn_tui_in_pty_with_doc("herdr-app");
+    wait_for_ls_addresses(&env, &expected_remaining, Duration::from_secs(15));
+    send_detach(writer2.as_mut(), bytes2.as_ref());
+    let status2 =
+        wait_for_exit(child2.as_mut(), Duration::from_secs(10)).expect("窗口 2 应在 detach 后退出");
+    assert!(status2.success());
+    drop(writer2);
+    let _ = drain2.join();
     wait_for_path_removed(&env.sock, Duration::from_secs(5));
     wait_for_path_removed(&env.client_sock(), Duration::from_secs(5));
 }

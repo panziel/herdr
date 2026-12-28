@@ -5,9 +5,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock, RwLock,
+};
 
-use herdr_core_client::{HerdrCoreClient, InitialSize, RunParams};
+use herdr_core_client::{DisplayFacts, HerdrCoreClient, InitialSize, RunParams};
 
 pub(crate) const HERDR_TUI_SOCKET_ENV: &str = "HERDR_TUI_SOCKET";
 
@@ -41,6 +44,7 @@ pub(crate) struct HerdrCoreBackend {
     pub(crate) rt: tokio::runtime::Handle,
     pub(crate) tui_socket: Option<PathBuf>,
     pub(crate) default_keep: bool,
+    host_cell_size: Arc<AtomicU64>,
 }
 
 impl HerdrCoreBackend {
@@ -55,8 +59,29 @@ impl HerdrCoreBackend {
             rt,
             tui_socket,
             default_keep,
+            host_cell_size: Arc::new(AtomicU64::new(0)),
         }
     }
+
+    pub(crate) fn set_host_cell_size(&self, width_px: u32, height_px: u32) {
+        let packed = if width_px > 0 && height_px > 0 {
+            (u64::from(width_px) << 32) | u64::from(height_px)
+        } else {
+            0
+        };
+        self.host_cell_size.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn host_cell_size(&self) -> Option<[u32; 2]> {
+        let packed = self.host_cell_size.load(Ordering::Acquire);
+        let width = (packed >> 32) as u32;
+        let height = packed as u32;
+        (width > 0 && height > 0).then_some([width, height])
+    }
+}
+
+pub(crate) fn active_host_cell_size() -> Option<[u32; 2]> {
+    active_herdr_core_backend().and_then(|backend| backend.host_cell_size())
 }
 
 fn backend_slot() -> &'static RwLock<Option<HerdrCoreBackend>> {
@@ -125,6 +150,11 @@ pub(crate) fn build_run_params(
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| path.to_string_lossy().into_owned());
 
+    let display = active_host_cell_size().map(|cell| DisplayFacts {
+        cell: Some(cell),
+        ..Default::default()
+    });
+
     RunParams {
         argv,
         line,
@@ -136,6 +166,7 @@ pub(crate) fn build_run_params(
             cols: cols.max(1),
             rows: rows.max(1),
         }),
+        display,
         no_parent: Some(true),
         ..Default::default()
     }
@@ -186,5 +217,70 @@ mod tests {
         });
         assert_eq!(params.on.as_deref(), Some("box"));
         assert!(!params.env.contains_key(HERDR_TUI_SOCKET_ENV));
+    }
+
+    #[test]
+    fn host_cell_size_round_trips_into_run_params_display() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let handle = rt.handle().clone();
+        // 构建不发网络的占位 backend 验证 host_cell_size 打包逻辑。
+        let backend = HerdrCoreBackend {
+            client: rt.block_on(async {
+                let (c, s) = tokio::io::duplex(4096);
+                let (sr, mut sw) = tokio::io::split(s);
+                let server = tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                    let mut br = BufReader::new(sr);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "generation": 1,
+                            "version": "test",
+                            "core": { "id": "c1", "name": "test" },
+                            "framed": true,
+                            "methods": [],
+                            "features": []
+                        }
+                    });
+                    let mut buf = serde_json::to_vec(&resp).unwrap();
+                    buf.push(b'\n');
+                    let _ = sw.write_all(&buf).await;
+                    let _ = sw.flush().await;
+                });
+                let (ccr, ccw) = tokio::io::split(c);
+                let client =
+                    HerdrCoreClient::connect_io(ccr, ccw, None, std::time::Duration::from_secs(2))
+                        .await
+                        .unwrap();
+                let _ = server.await;
+                client
+            }),
+            rt: handle,
+            tui_socket: None,
+            default_keep: true,
+            host_cell_size: Arc::new(AtomicU64::new(0)),
+        };
+        drop((cr, cw));
+        let _guard = install_herdr_core_backend(backend);
+        assert_eq!(active_host_cell_size(), None);
+        if let Some(active) = active_herdr_core_backend() {
+            active.set_host_cell_size(10, 20);
+        }
+        assert_eq!(active_host_cell_size(), Some([10, 20]));
+        let params = build_run_params(None, Vec::new(), None, &[], true, 24, 80, None);
+        assert_eq!(
+            params.display.and_then(|d| d.cell),
+            Some([10, 20]),
+            "build_run_params 应携带当前宿主机 cell 像素尺寸"
+        );
     }
 }

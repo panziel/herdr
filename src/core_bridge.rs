@@ -10,12 +10,15 @@ use herdr_core_client::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+#[cfg(test)]
 use crate::app::AppState;
 use crate::detect::{parse_agent_label, AgentState, ProgramStatus};
 use crate::layout::PaneId;
 use crate::persist::{self, SessionSnapshot};
+#[cfg(test)]
 use crate::terminal::TerminalRuntimeRegistry;
 
+#[cfg(test)]
 pub(crate) const TUI_LAYOUT_DOC_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +68,7 @@ pub(crate) fn terminal_status_to_program_status(record: &TerminalRecord) -> Opti
     Some(ProgramStatus { state, agent })
 }
 
+#[cfg(test)]
 pub(crate) fn capture_tui_layout_doc(
     state: &AppState,
     runtimes: &TerminalRuntimeRegistry,
@@ -293,7 +297,11 @@ impl CoreBridge {
     pub(crate) fn from_client_with_doc(client: HerdrCoreClient, doc_name: Option<String>) -> Self {
         let layout_store = match doc_name.filter(|name| !name.is_empty()) {
             Some(name) => CoreDocLayoutStore::new(client.clone(), name, None),
-            None => CoreDocLayoutStore::tui_default(client.clone()),
+            None => CoreDocLayoutStore::new(
+                client.clone(),
+                herdr_core_client::DEFAULT_SHARED_APP_DOC_NAME,
+                None,
+            ),
         };
         Self {
             client,
@@ -476,8 +484,25 @@ impl CoreBridge {
         self.layout_store.clone()
     }
 
+    pub(crate) fn layout_doc_name(&self) -> &str {
+        self.layout_store.doc_name()
+    }
+
+    pub(crate) fn clone_meta_layout_store(&self) -> CoreDocLayoutStore {
+        let meta_name = crate::app_layout_doc::sidecar_meta_doc_name(self.layout_doc_name());
+        CoreDocLayoutStore::new(
+            self.client.clone(),
+            meta_name,
+            self.layout_store.machine().map(str::to_owned),
+        )
+    }
+
     pub(crate) fn layout_version(&self) -> u64 {
         self.layout_version
+    }
+
+    pub(crate) fn set_layout_version(&mut self, version: u64) {
+        self.layout_version = version;
     }
 
     pub(crate) fn take_changed_where_labels(
@@ -567,6 +592,16 @@ impl CoreBridge {
         Ok(true)
     }
 
+    /// 读取原始主文档 JSON 与版本号，以兼容 `herdr-app` 文档与旧版 `herdr-tui` 文档。
+    pub(crate) async fn load_raw_layout(
+        &mut self,
+    ) -> Result<(Option<serde_json::Value>, u64), CoreError> {
+        let loaded = self.layout_store.load::<serde_json::Value>().await?;
+        self.layout_version = loaded.version;
+        Ok((loaded.value, loaded.version))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn load_layout(&mut self) -> Result<Option<TuiLayoutDoc>, CoreError> {
         let loaded = self.layout_store.load::<TuiLayoutDoc>().await?;
         self.layout_version = loaded.version;
@@ -1012,7 +1047,9 @@ mod tests {
                 {
                     saw_updated_where = true;
                 }
-                CoreBridgeEvent::DocChanged(change) if change.name == "herdr-tui" => {
+                CoreBridgeEvent::DocChanged(change)
+                    if change.name == herdr_core_client::DEFAULT_SHARED_APP_DOC_NAME =>
+                {
                     saw_doc = true;
                 }
                 _ => {}

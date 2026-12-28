@@ -137,6 +137,7 @@ enum LoopEvent {
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
     CoreBridge(Box<crate::core_bridge::CoreBridgeEvent>),
+    LayoutSave(Box<crate::core_tui::LayoutSaveEvent>),
     TuiControl(crate::tui_control::ControlRequest),
     RenderRequested,
 }
@@ -609,7 +610,14 @@ impl HeadlessServer {
                 needs_graphics_render = false;
             }
 
-            if latest_shell_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
+            let skip_default_workspace = self
+                .core_runtime
+                .as_ref()
+                .is_some_and(|rt| rt.remote_cleared_spaces);
+            if latest_shell_client(&self.clients).is_some()
+                && !skip_default_workspace
+                && self.app.ensure_default_workspace()
+            {
                 needs_render = true;
                 needs_full_render = true;
                 needs_graphics_render = false;
@@ -742,6 +750,13 @@ impl HeadlessServer {
                                 LoopEvent::Timer
                             }
                         },
+                        maybe_save_ev = rt.layout_save_events_rx.recv(), if !rt.layout_save_events_closed => match maybe_save_ev {
+                            Some(ev) => LoopEvent::LayoutSave(Box::new(ev)),
+                            None => {
+                                rt.layout_save_events_closed = true;
+                                LoopEvent::Timer
+                            }
+                        },
                         maybe_ctrl = rt.control_rx.recv(), if !rt.control_closed => match maybe_ctrl {
                             Some(req) => LoopEvent::TuiControl(req),
                             None => {
@@ -842,6 +857,15 @@ impl HeadlessServer {
                         }
                         if refresh_where {
                             core_rt.where_sync_dirty = true;
+                        }
+                        self.core_runtime = Some(core_rt);
+                    }
+                }
+                LoopEvent::LayoutSave(ev) => {
+                    if let Some(mut core_rt) = self.core_runtime.take() {
+                        if core_rt.handle_layout_save_event(&mut self.app, *ev).await {
+                            needs_render = true;
+                            needs_full_render = true;
                         }
                         self.core_runtime = Some(core_rt);
                     }
@@ -1114,6 +1138,9 @@ impl HeadlessServer {
         self.sync_runtime_view_geometry();
         self.app.state.outer_terminal_focus = outer_terminal_focus;
         self.app.state.host_cell_size = host_cell_size;
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            backend.set_host_cell_size(host_cell_size.width_px, host_cell_size.height_px);
+        }
         let server_keybindings = self.server_keybindings.clone();
         apply_keybindings(&mut self.app, &server_keybindings);
         self.sync_visible_server_config_diagnostic(false);
@@ -2870,6 +2897,9 @@ impl HeadlessServer {
                 };
                 if observed.is_known() {
                     client.cell_size = observed;
+                    if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+                        backend.set_host_cell_size(observed.width_px, observed.height_px);
+                    }
                 }
                 client.pixel_mouse = pixel_mouse && observed.is_known();
                 if !client.shell_surface_active {

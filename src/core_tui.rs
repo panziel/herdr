@@ -16,10 +16,14 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::app::{App, AppPolicy};
+use crate::app_layout_doc::{
+    capture_herdr_app_doc, capture_tui_sidecar_meta, merge_herdr_app_docs, reconcile_herdr_app_doc,
+    HerdrAppDoc, SharedLayoutIndex, TuiSidecarMeta,
+};
 use crate::config::Config;
 use crate::core_bridge::{
-    capture_tui_layout_doc, restore_from_tui_layout_doc, terminal_status_to_program_status,
-    CoreBridge, CoreBridgeEvent, TuiLayoutDoc,
+    restore_from_tui_layout_doc, terminal_status_to_program_status, CoreBridge, CoreBridgeEvent,
+    TuiLayoutDoc,
 };
 use crate::events::AppEvent;
 use crate::layout::PaneId;
@@ -35,6 +39,7 @@ use crate::tui_control::{
 
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const LAYOUT_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const LAYOUT_CAS_MAX_RETRIES: usize = 4;
 const MACHINE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const CORE_HOST_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const CORE_HOST_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -44,46 +49,157 @@ const CORE_HOST_STARTUP_ERROR_FILE_ENV: &str = "HERDR_CORE_STARTUP_ERROR_FILE";
 
 static STARTUP_ERR_SEQ: AtomicU32 = AtomicU32::new(1);
 
-pub(crate) type LayoutSaveJob = (TuiLayoutDoc, Option<oneshot::Sender<()>>);
+pub(crate) enum LayoutSaveCommand {
+    Save {
+        base_doc: HerdrAppDoc,
+        local_doc: HerdrAppDoc,
+        force_doc_write: bool,
+        local_meta: Box<TuiSidecarMeta>,
+        done_tx: Option<oneshot::Sender<()>>,
+    },
+    SyncRemoteVersion(u64),
+}
+
+pub(crate) enum LayoutSaveEvent {
+    Saved { doc: HerdrAppDoc, version: u64 },
+    MergedAndSaved { doc: HerdrAppDoc, version: u64 },
+}
 
 pub(crate) fn spawn_layout_save_worker(
     store: CoreDocLayoutStore,
+    meta_store: CoreDocLayoutStore,
     initial_version: u64,
+    initial_meta_version: u64,
 ) -> (
-    mpsc::UnboundedSender<LayoutSaveJob>,
+    mpsc::UnboundedSender<LayoutSaveCommand>,
+    mpsc::UnboundedReceiver<LayoutSaveEvent>,
     tokio::task::AbortHandle,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<LayoutSaveJob>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<LayoutSaveCommand>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<LayoutSaveEvent>();
     let handle = tokio::spawn(async move {
         let mut version = initial_version;
-        while let Some((doc, done_tx)) = rx.recv().await {
-            match store.save(&doc, version).await {
-                Ok(SaveOutcome::Saved { version: next }) => {
-                    version = next;
-                    info!(version, "已保存 herdr-tui 布局文档");
+        let mut meta_version = initial_meta_version;
+        let mut last_meta: Option<TuiSidecarMeta> = None;
+
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                LayoutSaveCommand::SyncRemoteVersion(remote_version) => {
+                    if remote_version > version {
+                        version = remote_version;
+                    }
                 }
-                Ok(SaveOutcome::Conflict {
-                    current_version,
-                    message,
-                }) => {
-                    // 冲突时不快进 version 强行重试覆盖，防止破坏远端并发修改。
-                    warn!(
-                        current_version,
-                        expected_version = version,
-                        %message,
-                        "保存 herdr-tui 布局文档发生版本冲突，已中止本次写入"
-                    );
+                LayoutSaveCommand::Save {
+                    base_doc,
+                    local_doc,
+                    force_doc_write,
+                    local_meta,
+                    done_tx,
+                } => {
+                    if force_doc_write || local_doc != base_doc {
+                        let mut current_base = base_doc;
+                        let mut candidate = local_doc;
+                        let mut had_conflict = false;
+                        for attempt in 0..LAYOUT_CAS_MAX_RETRIES {
+                            match store.save(&candidate, version).await {
+                                Ok(SaveOutcome::Saved { version: next }) => {
+                                    version = next;
+                                    info!(
+                                        doc = store.doc_name(),
+                                        version, had_conflict, "已保存共享布局文档"
+                                    );
+                                    let ev = if had_conflict {
+                                        LayoutSaveEvent::MergedAndSaved {
+                                            doc: candidate,
+                                            version,
+                                        }
+                                    } else {
+                                        LayoutSaveEvent::Saved {
+                                            doc: candidate,
+                                            version,
+                                        }
+                                    };
+                                    let _ = ev_tx.send(ev);
+                                    break;
+                                }
+                                Ok(SaveOutcome::Conflict {
+                                    current_version,
+                                    message,
+                                }) => {
+                                    had_conflict = true;
+                                    warn!(
+                                        doc = store.doc_name(),
+                                        attempt = attempt + 1,
+                                        current_version,
+                                        expected_version = version,
+                                        %message,
+                                        "共享布局文档写入冲突，正在拉取远端并三路合并重试"
+                                    );
+                                    match store.load::<HerdrAppDoc>().await {
+                                        Ok(loaded) => {
+                                            let remote_doc = loaded.value.unwrap_or_default();
+                                            let merged = merge_herdr_app_docs(
+                                                &current_base,
+                                                &candidate,
+                                                &remote_doc,
+                                            );
+                                            current_base = remote_doc;
+                                            candidate = merged;
+                                            version = loaded.version;
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "冲突后拉取远端共享布局失败，中止本次重试");
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, doc = store.doc_name(), "保存共享布局文档失败");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if last_meta.as_ref() != Some(local_meta.as_ref()) {
+                        let mut saved_meta = false;
+                        for attempt in 0..LAYOUT_CAS_MAX_RETRIES {
+                            match meta_store.save(local_meta.as_ref(), meta_version).await {
+                                Ok(SaveOutcome::Saved { version: next }) => {
+                                    meta_version = next;
+                                    saved_meta = true;
+                                    break;
+                                }
+                                Ok(SaveOutcome::Conflict {
+                                    current_version, ..
+                                }) => {
+                                    meta_version = current_version;
+                                    warn!(
+                                        doc = meta_store.doc_name(),
+                                        attempt = attempt + 1,
+                                        current_version,
+                                        "sidecar 元数据冲突，使用最新版本号重试"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, doc = meta_store.doc_name(), "保存 sidecar 元数据失败");
+                                    break;
+                                }
+                            }
+                        }
+                        if saved_meta {
+                            last_meta = Some(*local_meta);
+                        }
+                    }
+
+                    if let Some(done) = done_tx {
+                        let _ = done.send(());
+                    }
                 }
-                Err(err) => {
-                    warn!(error = %err, "保存 herdr-tui 布局文档失败");
-                }
-            }
-            if let Some(done) = done_tx {
-                let _ = done.send(());
             }
         }
     });
-    (tx, handle.abort_handle())
+    (tx, ev_rx, handle.abort_handle())
 }
 
 pub(crate) struct InProcessCoreRuntime {
@@ -97,8 +213,15 @@ pub(crate) struct InProcessCoreRuntime {
     pub(crate) where_sync_dirty: bool,
     pub(crate) label_sync_tx: mpsc::UnboundedSender<(String, BTreeMap<String, String>)>,
     pub(crate) label_sync_abort: tokio::task::AbortHandle,
-    pub(crate) layout_save_tx: mpsc::UnboundedSender<LayoutSaveJob>,
+    pub(crate) layout_save_tx: mpsc::UnboundedSender<LayoutSaveCommand>,
+    pub(crate) layout_save_events_rx: mpsc::UnboundedReceiver<LayoutSaveEvent>,
+    pub(crate) layout_save_events_closed: bool,
     pub(crate) layout_save_abort: tokio::task::AbortHandle,
+    pub(crate) layout_index: SharedLayoutIndex,
+    pub(crate) last_synced_doc: HerdrAppDoc,
+    pub(crate) last_synced_version: u64,
+    pub(crate) remote_cleared_spaces: bool,
+    pub(crate) force_initial_doc_write: bool,
     pub(crate) layout_writes_suspended: bool,
     pub(crate) core_state_generation: u64,
     pub(crate) cached_core_state: Option<(u64, Arc<crate::protocol::endpoint::EndpointCoreState>)>,
@@ -189,24 +312,57 @@ impl InProcessCoreRuntime {
     pub(crate) fn enqueue_layout_save(&mut self, app: &App) {
         self.layout_save_deadline = None;
         if self.layout_writes_suspended {
-            warn!("启动布局恢复曾失败，跳过自动保存 herdr-tui 布局文档以免覆写远端布局");
+            warn!("启动布局恢复曾失败，跳过自动保存共享布局文档以免覆写远端布局");
             return;
         }
-        let doc = capture_tui_layout_doc(&app.state, &app.terminal_runtimes);
-        if self.layout_save_tx.send((doc, None)).is_err() {
-            warn!("后台布局保存任务已退出，无法保存 herdr-tui 布局文档");
+        if !app.state.workspaces.is_empty() {
+            self.remote_cleared_spaces = false;
+        }
+        let local_doc =
+            capture_herdr_app_doc(&app.state, &app.terminal_runtimes, &mut self.layout_index);
+        let local_meta =
+            capture_tui_sidecar_meta(&app.state, &app.terminal_runtimes, &self.layout_index);
+        let force_doc_write = self.force_initial_doc_write;
+        self.force_initial_doc_write = false;
+        if self
+            .layout_save_tx
+            .send(LayoutSaveCommand::Save {
+                base_doc: self.last_synced_doc.clone(),
+                local_doc,
+                force_doc_write,
+                local_meta: Box::new(local_meta),
+                done_tx: None,
+            })
+            .is_err()
+        {
+            warn!("后台布局保存任务已退出，无法保存共享布局文档");
         }
     }
 
     pub(crate) async fn flush_layout_on_shutdown(&mut self, app: &App) {
         self.layout_save_deadline = None;
         if self.layout_writes_suspended {
-            warn!("启动布局恢复曾失败，退出时跳过保存 herdr-tui 布局文档以免覆写远端布局");
+            warn!("启动布局恢复曾失败，退出时跳过保存共享布局文档以免覆写远端布局");
             return;
         }
-        let doc = capture_tui_layout_doc(&app.state, &app.terminal_runtimes);
+        let local_doc =
+            capture_herdr_app_doc(&app.state, &app.terminal_runtimes, &mut self.layout_index);
+        let local_meta =
+            capture_tui_sidecar_meta(&app.state, &app.terminal_runtimes, &self.layout_index);
+        let force_doc_write = self.force_initial_doc_write;
+        self.force_initial_doc_write = false;
         let (done_tx, done_rx) = oneshot::channel();
-        if self.layout_save_tx.send((doc, Some(done_tx))).is_err() {
+        if self
+            .layout_save_tx
+            .send(LayoutSaveCommand::Save {
+                base_doc: self.last_synced_doc.clone(),
+                local_doc,
+                force_doc_write,
+                local_meta: Box::new(local_meta),
+                done_tx: Some(done_tx),
+            })
+            .is_err()
+        {
             warn!("后台布局保存任务已退出，退出时未能落盘布局文档");
             return;
         }
@@ -214,7 +370,48 @@ impl InProcessCoreRuntime {
             .await
             .is_err()
         {
-            warn!("退出时等待 herdr-tui 布局文档保存超时");
+            warn!("退出时等待共享布局文档保存超时");
+        }
+    }
+
+    pub(crate) async fn handle_layout_save_event(
+        &mut self,
+        app: &mut App,
+        event: LayoutSaveEvent,
+    ) -> bool {
+        match event {
+            LayoutSaveEvent::Saved { doc, version } => {
+                if version >= self.last_synced_version {
+                    self.last_synced_doc = doc;
+                    self.last_synced_version = version;
+                    self.bridge.set_layout_version(version);
+                }
+                false
+            }
+            LayoutSaveEvent::MergedAndSaved { doc, version } => {
+                if version >= self.last_synced_version {
+                    self.last_synced_doc = doc.clone();
+                    self.last_synced_version = version;
+                    self.bridge.set_layout_version(version);
+                    if let Err(err) = reconcile_herdr_app_doc(
+                        app,
+                        &mut self.bridge,
+                        &mut self.layout_index,
+                        &doc,
+                        None,
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "冲突合并后刷新本地 App 布局失败");
+                        return false;
+                    }
+                    self.remote_cleared_spaces = doc.spaces.is_empty();
+                    self.where_sync_dirty = true;
+                    self.mark_core_state_dirty();
+                    return true;
+                }
+                false
+            }
         }
     }
 
@@ -408,8 +605,64 @@ impl InProcessCoreRuntime {
                 true
             }
             CoreBridgeEvent::DocChanged(change) => {
-                info!(doc = %change.name, version = ?change.version, "收到 herdr-core 文档变更事件");
-                false
+                if change.name != self.bridge.layout_doc_name() {
+                    return false;
+                }
+                if let Some(ver) = change.version {
+                    if ver <= self.last_synced_version {
+                        return false;
+                    }
+                }
+                let store = self.bridge.clone_layout_store();
+                match store.load::<HerdrAppDoc>().await {
+                    Ok(loaded) => {
+                        if loaded.version <= self.last_synced_version {
+                            return false;
+                        }
+                        let remote_doc = loaded.value.unwrap_or_default();
+                        let _ = self
+                            .layout_save_tx
+                            .send(LayoutSaveCommand::SyncRemoteVersion(loaded.version));
+                        self.last_synced_version = loaded.version;
+                        self.bridge.set_layout_version(loaded.version);
+                        if remote_doc == self.last_synced_doc {
+                            return false;
+                        }
+                        match reconcile_herdr_app_doc(
+                            app,
+                            &mut self.bridge,
+                            &mut self.layout_index,
+                            &remote_doc,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                info!(
+                                    doc = %change.name,
+                                    version = loaded.version,
+                                    reused = outcome.reused,
+                                    attached = outcome.attached_new,
+                                    detached = outcome.detached,
+                                    "已增量同步远端共享布局文档"
+                                );
+                                self.remote_cleared_spaces = remote_doc.spaces.is_empty();
+                                self.last_synced_doc = remote_doc;
+                                self.where_sync_dirty = true;
+                                self.mark_core_state_dirty();
+                                true
+                            }
+                            Err(err) => {
+                                warn!(doc = %change.name, error = %err, "增量同步远端共享布局文档失败");
+                                false
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(doc = %change.name, error = %err, "读取变更后的共享布局文档失败");
+                        false
+                    }
+                }
             }
             CoreBridgeEvent::Resynced { terminals } => {
                 info!(count = terminals.len(), "herdr-core 事件流完成快照同步");
@@ -757,22 +1010,81 @@ fn run_core_host_inner(
         )?;
 
         let mut restore_failed = false;
-        match bridge.load_layout().await {
-            Ok(Some(doc)) => {
-                if let Err(err) = restore_from_tui_layout_doc(&mut app, &mut bridge, &doc).await {
-                    restore_failed = true;
-                    warn!(error = %err, "从 herdr-tui 文档恢复布局失败，将创建默认空间并跳过启动覆盖写入");
+        let mut layout_index = SharedLayoutIndex::default();
+        let mut initial_synced_doc = HerdrAppDoc::default();
+        let mut initial_synced_version = 0u64;
+        let mut force_initial_doc_write = false;
+        let remote_cleared_spaces = false;
+
+        let meta_store = bridge.clone_meta_layout_store();
+        let (initial_meta, initial_meta_version) = match meta_store.load::<TuiSidecarMeta>().await {
+            Ok(loaded) => (loaded.value, loaded.version),
+            Err(err) => {
+                warn!(error = %err, doc = meta_store.doc_name(), "读取 sidecar 元数据失败，忽略旧元数据");
+                (None, 0)
+            }
+        };
+
+        match bridge.load_raw_layout().await {
+            Ok((Some(raw), version)) => {
+                initial_synced_version = version;
+                if raw.get("session").is_some() {
+                    // 兼容旧版 herdr-tui 文档格式，读取后自动升级为共享 herdr-app 结构。
+                    match serde_json::from_value::<TuiLayoutDoc>(raw) {
+                        Ok(legacy_doc) => {
+                            if let Err(err) =
+                                restore_from_tui_layout_doc(&mut app, &mut bridge, &legacy_doc)
+                                    .await
+                            {
+                                restore_failed = true;
+                                warn!(error = %err, "从旧版布局文档恢复失败，将创建默认空间并跳过启动覆盖写入");
+                            } else {
+                                force_initial_doc_write = true;
+                            }
+                        }
+                        Err(err) => {
+                            restore_failed = true;
+                            warn!(error = %err, "解析旧版布局文档失败，将创建默认空间并跳过启动覆盖写入");
+                        }
+                    }
+                } else {
+                    match serde_json::from_value::<HerdrAppDoc>(raw) {
+                        Ok(doc) => {
+                            if let Err(err) = reconcile_herdr_app_doc(
+                                &mut app,
+                                &mut bridge,
+                                &mut layout_index,
+                                &doc,
+                                initial_meta.as_ref(),
+                            )
+                            .await
+                            {
+                                restore_failed = true;
+                                warn!(error = %err, "从共享布局文档恢复失败，将创建默认空间并跳过启动覆盖写入");
+                            } else {
+                                initial_synced_doc = doc;
+                            }
+                        }
+                        Err(err) => {
+                            restore_failed = true;
+                            warn!(error = %err, "解析共享布局文档失败，将创建默认空间并跳过启动覆盖写入");
+                        }
+                    }
                 }
             }
-            Ok(None) => {}
+            Ok((None, version)) => {
+                initial_synced_version = version;
+                force_initial_doc_write = true;
+            }
             Err(err) => {
                 restore_failed = true;
-                warn!(error = %err, "读取 herdr-tui 文档失败，将创建默认空间并跳过启动覆盖写入");
+                warn!(error = %err, "读取共享布局文档失败，将创建默认空间并跳过启动覆盖写入");
             }
         }
 
-        if app.state.workspaces.is_empty() {
+        if app.state.workspaces.is_empty() && !remote_cleared_spaces {
             app.create_workspace_with_options(initial_workspace_cwd(), true)?;
+            force_initial_doc_write = true;
         }
 
         let (label_sync_tx, mut label_sync_rx) =
@@ -812,8 +1124,12 @@ fn run_core_host_inner(
             }
         });
 
-        let (layout_save_tx, layout_save_abort) =
-            spawn_layout_save_worker(bridge.clone_layout_store(), bridge.layout_version());
+        let (layout_save_tx, layout_save_events_rx, layout_save_abort) = spawn_layout_save_worker(
+            bridge.clone_layout_store(),
+            meta_store,
+            initial_synced_version,
+            initial_meta_version,
+        );
 
         let mut core_runtime = InProcessCoreRuntime {
             bridge,
@@ -827,7 +1143,14 @@ fn run_core_host_inner(
             label_sync_tx,
             label_sync_abort: label_sync_handle.abort_handle(),
             layout_save_tx,
+            layout_save_events_rx,
+            layout_save_events_closed: false,
             layout_save_abort,
+            layout_index,
+            last_synced_doc: initial_synced_doc,
+            last_synced_version: initial_synced_version,
+            remote_cleared_spaces,
+            force_initial_doc_write,
             layout_writes_suspended: restore_failed,
             core_state_generation: 1,
             cached_core_state: None,
@@ -844,7 +1167,7 @@ fn run_core_host_inner(
         };
         core_runtime.sync_focus(&app);
         core_runtime.flush_where_labels_if_dirty(&app);
-        if !restore_failed {
+        if !restore_failed && (force_initial_doc_write || !app.state.workspaces.is_empty()) {
             core_runtime.enqueue_layout_save(&app);
         }
 
@@ -959,8 +1282,12 @@ mod tests {
         let sock_path = sock_dir.join(format!("c-{seq}.sock"));
         let (listener, control_rx) = ControlListener::bind(sock_path).unwrap();
         let bridge = CoreBridge::from_client(client);
-        let (layout_save_tx, layout_save_abort) =
-            spawn_layout_save_worker(bridge.clone_layout_store(), 0);
+        let (layout_save_tx, layout_save_events_rx, layout_save_abort) = spawn_layout_save_worker(
+            bridge.clone_layout_store(),
+            bridge.clone_meta_layout_store(),
+            0,
+            0,
+        );
         let (bridge_events_tx, bridge_events_rx) = mpsc::unbounded_channel();
         let bridge_events_task = tokio::spawn(async move {
             let _tx = bridge_events_tx;
@@ -991,7 +1318,14 @@ mod tests {
             label_sync_tx,
             label_sync_abort: label_task.abort_handle(),
             layout_save_tx,
+            layout_save_events_rx,
+            layout_save_events_closed: false,
             layout_save_abort,
+            layout_index: SharedLayoutIndex::default(),
+            last_synced_doc: HerdrAppDoc::default(),
+            last_synced_version: 0,
+            remote_cleared_spaces: false,
+            force_initial_doc_write: false,
             layout_writes_suspended,
             core_state_generation: 1,
             cached_core_state: None,
@@ -1032,22 +1366,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn layout_save_worker_aborts_on_conflict_without_forced_retry() {
-        let (client, mut methods, server) = fake_client_with_doc_server(true).await;
-        let (mut rt, app, sock_dir) = make_runtime(client.clone(), false);
+    async fn layout_save_worker_merges_and_retries_on_conflict() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sbr = BufReader::new(sr);
+        let (method_tx, mut method_rx) = tokio::sync::mpsc::channel(16);
 
-        rt.flush_layout_on_shutdown(&app).await;
-        assert_eq!(methods.recv().await.as_deref(), Some("doc.set"));
-        assert_eq!(methods.recv().await.as_deref(), Some("doc.get"));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(120), methods.recv())
-                .await
-                .is_err(),
-            "冲突后不应强行再次 doc.set 覆盖远端布局"
-        );
+        let remote_doc = json!({
+            "spaces": [{
+                "id": "s_remote",
+                "name": "remote",
+                "folder": "/r",
+                "color": "teal",
+                "tabs": []
+            }]
+        });
+
+        let server = tokio::spawn(async move {
+            let mut hello_line = String::new();
+            sbr.read_line(&mut hello_line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&hello_line).unwrap();
+            let mut hello_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "test",
+                    "core": { "id": "c1", "name": "test" },
+                    "framed": true,
+                    "methods": [],
+                    "features": []
+                }
+            }))
+            .unwrap();
+            hello_resp.push(b'\n');
+            sw.write_all(&hello_resp).await.unwrap();
+            sw.flush().await.unwrap();
+
+            let mut first_set = true;
+            let mut saved_merged: Option<Value> = None;
+            while let Ok(Some(frame)) = wire::read_frame(&mut sbr).await {
+                let req: Value = serde_json::from_slice(&frame.payload).unwrap();
+                let method = req["method"].as_str().unwrap_or_default().to_owned();
+                let _ = method_tx.send(method.clone()).await;
+                let resp = match method.as_str() {
+                    "doc.set" if req["params"]["name"] == "herdr-app" && first_set => {
+                        first_set = false;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": "version mismatch",
+                                "data": { "kind": "conflict" }
+                            }
+                        })
+                    }
+                    "doc.set" if req["params"]["name"] == "herdr-app" => {
+                        saved_merged = Some(req["params"]["value"].clone());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": { "version": 10 }
+                        })
+                    }
+                    "doc.set" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": { "version": 1 }
+                    }),
+                    "doc.get" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": { "value": remote_doc, "version": 9 }
+                    }),
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {}
+                    }),
+                };
+                let bytes = serde_json::to_vec(&resp).unwrap();
+                sw.write_all(&encode_frame(0, FrameKind::DATA, &bytes).unwrap())
+                    .await
+                    .unwrap();
+                sw.flush().await.unwrap();
+            }
+            saved_merged
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = HerdrCoreClient::connect_io(cr, cw, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (mut rt, app, sock_dir) = make_runtime(client.clone(), false);
+        rt.force_initial_doc_write = true;
+        rt.last_synced_doc = HerdrAppDoc::default();
+        let local_doc = HerdrAppDoc {
+            spaces: vec![crate::app_layout_doc::HerdrAppSpace {
+                id: "s_local".into(),
+                name: "local".into(),
+                folder: "/l".into(),
+                tabs: vec![],
+                rest: serde_json::Map::new(),
+            }],
+            rest: serde_json::Map::new(),
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        rt.layout_save_tx
+            .send(LayoutSaveCommand::Save {
+                base_doc: HerdrAppDoc::default(),
+                local_doc,
+                force_doc_write: true,
+                local_meta: Box::new(TuiSidecarMeta::default()),
+                done_tx: Some(done_tx),
+            })
+            .unwrap();
+        let _ = done_rx.await;
+        let _ = app;
+
+        assert_eq!(method_rx.recv().await.as_deref(), Some("doc.set"));
+        assert_eq!(method_rx.recv().await.as_deref(), Some("doc.get"));
+        assert_eq!(method_rx.recv().await.as_deref(), Some("doc.get"));
+        assert_eq!(method_rx.recv().await.as_deref(), Some("doc.set"));
+        match rt.layout_save_events_rx.recv().await {
+            Some(LayoutSaveEvent::MergedAndSaved { version, doc }) => {
+                assert_eq!(version, 10);
+                assert_eq!(doc.spaces.len(), 2);
+                assert_eq!(doc.spaces[0].rest.get("color"), Some(&json!("teal")));
+            }
+            _ => panic!("期望收到 MergedAndSaved 事件"),
+        }
         drop(rt);
         client.shutdown().await;
-        let _ = server.await;
+        let merged = server.await.unwrap().expect("应写入合并后的文档");
+        assert_eq!(merged["spaces"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(sock_dir);
     }
 

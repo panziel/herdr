@@ -10,6 +10,7 @@ use crate::events::SEEN_LABEL_KEY;
 use crate::types::CoreError;
 
 pub const DEFAULT_TUI_DOC_NAME: &str = "herdr-tui";
+pub const DEFAULT_SHARED_APP_DOC_NAME: &str = "herdr-app";
 pub const WHERE_LABEL_KEY: &str = "where";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

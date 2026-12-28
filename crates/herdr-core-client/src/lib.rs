@@ -10,7 +10,7 @@ pub use client::{AttachStream, ConnectConfig, EventSubscription, HerdrCoreClient
 pub use events::{DocChange, EventBatch, EventKind, EventLines, SEEN_LABEL_KEY};
 pub use layout_store::{
     format_where_label, seen_label_map, where_label_map, CoreDocLayoutStore, SaveOutcome,
-    VersionedLayout, DEFAULT_TUI_DOC_NAME, WHERE_LABEL_KEY,
+    VersionedLayout, DEFAULT_SHARED_APP_DOC_NAME, DEFAULT_TUI_DOC_NAME, WHERE_LABEL_KEY,
 };
 pub use types::{
     AttachParams, AttachResult, CoreError, CoreInfo, DisplayFacts, DocGetResult, DocSetResult,
