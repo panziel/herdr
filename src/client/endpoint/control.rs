@@ -10,6 +10,7 @@ pub(crate) enum EndpointControlMessage {
     HealthPong,
     AgentViewProjection(DecodedAgentViewProjection),
     AgentCompletions(crate::protocol::endpoint::EndpointAgentCompletions),
+    CoreState(crate::protocol::endpoint::EndpointCoreState),
     Snapshot(Box<crate::protocol::ClientShellSnapshot>),
     Ignored,
 }
@@ -24,6 +25,11 @@ pub(crate) fn decode_endpoint_control(
     if kind == crate::protocol::endpoint::AGENT_COMPLETIONS_KIND {
         return Ok(serde_json::from_str(data)
             .map(EndpointControlMessage::AgentCompletions)
+            .unwrap_or(EndpointControlMessage::Ignored));
+    }
+    if kind == crate::protocol::endpoint::CORE_STATE_KIND {
+        return Ok(serde_json::from_str(data)
+            .map(EndpointControlMessage::CoreState)
             .unwrap_or(EndpointControlMessage::Ignored));
     }
     if kind == crate::protocol::endpoint::AGENT_VIEW_PROJECTION_KIND {
@@ -180,5 +186,41 @@ mod tests {
             ClientEndpointId::Ssh(ProfileId::parse("0123456789abcdef0123456789abcdef").unwrap());
         assert!(protocol_failure_is_fatal(&ClientEndpointId::Local));
         assert!(!protocol_failure_is_fatal(&remote));
+    }
+
+    #[test]
+    fn unknown_core_background_status_falls_back_to_unknown() {
+        let raw = serde_json::json!({
+            "boot_id": "boot-1",
+            "revision": 3,
+            "focused_remote_terminal": true,
+            "background_terminals": [{
+                "address": "t1",
+                "label": "agent",
+                "cwd": "/tmp",
+                "status": "some_future_status"
+            }],
+            "machines": []
+        });
+        let decoded =
+            decode_endpoint_control(crate::protocol::endpoint::CORE_STATE_KIND, &raw.to_string())
+                .unwrap();
+        let EndpointControlMessage::CoreState(state) = decoded else {
+            panic!("期望解码为 CoreState");
+        };
+        assert_eq!(state.background_terminals.len(), 1);
+        assert_eq!(
+            state.background_terminals[0].status,
+            crate::api::schema::AgentStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn malformed_core_state_envelope_is_ignored() {
+        assert!(matches!(
+            decode_endpoint_control(crate::protocol::endpoint::CORE_STATE_KIND, "not json")
+                .unwrap(),
+            EndpointControlMessage::Ignored
+        ));
     }
 }

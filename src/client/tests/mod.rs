@@ -283,18 +283,26 @@ fn image_bridge_follows_the_selected_remote_endpoint() {
         crate::client::endpoint::ProfileId::parse("0123456789abcdef0123456789abcdef").unwrap(),
     );
 
-    assert!(endpoint_accepts_local_images(false, &remote, true));
+    assert!(endpoint_accepts_local_images(false, &remote, true, false));
     assert!(endpoint_accepts_local_images(
         true,
         &crate::client::endpoint::ClientEndpointId::Local,
+        true,
+        false,
+    ));
+    assert!(endpoint_accepts_local_images(
+        false,
+        &crate::client::endpoint::ClientEndpointId::Local,
+        true,
         true,
     ));
     assert!(!endpoint_accepts_local_images(
         false,
         &crate::client::endpoint::ClientEndpointId::Local,
         true,
+        false,
     ));
-    assert!(!endpoint_accepts_local_images(false, &remote, false));
+    assert!(!endpoint_accepts_local_images(false, &remote, false, false));
 }
 
 #[cfg(unix)]

@@ -647,14 +647,57 @@ impl HeadlessServer {
                     self.server_config_diagnostic_without_keybindings.clone()
                 };
                 candidate.revision = client.shell_projection_revision;
+                let (candidate_core_state, candidate_core_gen, core_state_changed) =
+                    if let Some(rt) = self.core_runtime.as_mut() {
+                        let gen = rt.core_state_generation();
+                        if client.shell_core_state_generation != gen {
+                            let next = rt.core_state_projection(
+                                &self.app,
+                                &candidate.boot_id,
+                                client.shell_projection_revision,
+                            );
+                            let changed = match client.shell_core_state.as_ref() {
+                                Some(prev) => {
+                                    prev.focused_remote_terminal != next.focused_remote_terminal
+                                        || prev.background_terminals != next.background_terminals
+                                        || prev.machines != next.machines
+                                }
+                                None => true,
+                            };
+                            (Some(next), Some(gen), changed)
+                        } else {
+                            (None, Some(gen), false)
+                        }
+                    } else {
+                        (None, None, client.shell_core_state.is_some())
+                    };
                 if client.shell_snapshot.as_ref() != Some(&candidate)
                     || client.shell_agent_completions.as_ref() != Some(&completions)
                     || client.shell_agent_view != agent_view
+                    || core_state_changed
                 {
                     client.shell_projection_revision =
                         client.shell_projection_revision.saturating_add(1);
                     candidate.revision = client.shell_projection_revision;
                     completions.revision = candidate.revision;
+                    let core_state_framed = if let Some(mut cs) = candidate_core_state {
+                        cs.revision = candidate.revision;
+                        let framed = match crate::protocol::endpoint::core_state_message(&cs)
+                            .map_err(std::io::Error::other)
+                            .and_then(|message| {
+                                Self::frame_server_message(&message).map_err(std::io::Error::other)
+                            }) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                warn!(client_id, err = %err, "failed to frame core state");
+                                broken_clients.push(client_id);
+                                continue;
+                            }
+                        };
+                        Some((cs, framed))
+                    } else {
+                        None
+                    };
                     let completion_framed =
                         match crate::protocol::endpoint::agent_completions_message(&completions)
                             .map_err(std::io::Error::other)
@@ -720,8 +763,16 @@ impl HeadlessServer {
                         continue;
                     };
                     let mut state_framed = projection_framed.unwrap_or_default();
-                    state_framed.reserve_exact(completion_framed.len() + snapshot_framed.len());
+                    let extra_core_len = core_state_framed
+                        .as_ref()
+                        .map_or(0, |(_, bytes)| bytes.len());
+                    state_framed.reserve_exact(
+                        completion_framed.len() + extra_core_len + snapshot_framed.len(),
+                    );
                     state_framed.extend_from_slice(&completion_framed);
+                    if let Some((_, bytes)) = core_state_framed.as_ref() {
+                        state_framed.extend_from_slice(bytes);
+                    }
                     state_framed.extend_from_slice(&snapshot_framed);
                     if writer.control.send_state(state_framed).is_err() {
                         broken_clients.push(client_id);
@@ -729,6 +780,12 @@ impl HeadlessServer {
                     }
                     client.shell_snapshot = Some(candidate);
                     client.shell_agent_completions = Some(completions);
+                    if let Some((cs, _)) = core_state_framed {
+                        client.shell_core_state = Some(cs);
+                    }
+                    if let Some(gen) = candidate_core_gen {
+                        client.shell_core_state_generation = gen;
+                    }
                     client.shell_agent_view = agent_view;
                 }
                 shell_projection_revision = client.shell_projection_revision;

@@ -34,6 +34,92 @@ pub const AGENT_COMPLETIONS_KIND: &str = "endpoint.agent-completions.v1";
 /// `tab.rename` treats an empty or whitespace-only label as clearing the custom
 /// name. Older servers store the empty string as the tab name instead.
 pub const TAB_LABEL_CLEAR_CAPABILITY: &str = "tab_label_clear";
+pub const CORE_STATE_KIND: &str = "endpoint.core-state.v1";
+pub const CORE_ACTION_KIND: &str = "endpoint.core-action.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointCoreBackgroundTerminal {
+    pub address: String,
+    pub label: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(
+        default = "default_unknown_agent_status",
+        deserialize_with = "deserialize_lossy_agent_status"
+    )]
+    pub status: crate::api::schema::AgentStatus,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointCoreMachine {
+    pub name: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub temporary: bool,
+}
+
+impl EndpointCoreMachine {
+    pub fn is_connected(&self) -> bool {
+        self.state == "connected"
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointCoreState {
+    pub boot_id: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub focused_remote_terminal: bool,
+    #[serde(default)]
+    pub background_terminals: Vec<EndpointCoreBackgroundTerminal>,
+    #[serde(default)]
+    pub machines: Vec<EndpointCoreMachine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum EndpointCoreAction {
+    PeekTerminal {
+        address: String,
+    },
+    KeepTerminal {
+        address: String,
+        #[serde(default = "default_keep_place")]
+        place: String,
+    },
+    OpenOnMachine {
+        machine: String,
+    },
+    ConnectMachine {
+        machine: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+fn default_keep_place() -> String {
+    "tab".to_owned()
+}
+
+fn default_unknown_agent_status() -> crate::api::schema::AgentStatus {
+    crate::api::schema::AgentStatus::Unknown
+}
+
+fn deserialize_lossy_agent_status<'de, D>(
+    deserializer: D,
+) -> Result<crate::api::schema::AgentStatus, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or(crate::api::schema::AgentStatus::Unknown))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointAgentCompletions {
@@ -122,6 +208,22 @@ pub fn agent_completions_message(
     Ok(ServerMessage::EndpointControl {
         kind: AGENT_COMPLETIONS_KIND.into(),
         data: serde_json::to_string(projection)?,
+    })
+}
+
+pub fn core_state_message(state: &EndpointCoreState) -> serde_json::Result<ServerMessage> {
+    Ok(ServerMessage::EndpointControl {
+        kind: CORE_STATE_KIND.into(),
+        data: serde_json::to_string(state)?,
+    })
+}
+
+pub fn core_action_message(
+    action: &EndpointCoreAction,
+) -> serde_json::Result<super::ClientMessage> {
+    Ok(super::ClientMessage::EndpointControl {
+        kind: CORE_ACTION_KIND.into(),
+        data: serde_json::to_string(action)?,
     })
 }
 
@@ -421,5 +523,55 @@ mod tests {
         value["future_service"] = serde_json::json!("v2");
         let decoded: EndpointServerWelcome = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, welcome);
+    }
+
+    #[test]
+    fn core_state_and_action_roundtrip_and_unknown_fallback() {
+        let state = EndpointCoreState {
+            boot_id: "b1".into(),
+            revision: 3,
+            focused_remote_terminal: true,
+            background_terminals: vec![EndpointCoreBackgroundTerminal {
+                address: "box/t9".into(),
+                label: "build".into(),
+                cwd: "/work".into(),
+                machine: Some("box".into()),
+                status: crate::api::schema::AgentStatus::Working,
+                parent: Some("t1".into()),
+            }],
+            machines: vec![EndpointCoreMachine {
+                name: "box".into(),
+                host: "box.local".into(),
+                state: "connected".into(),
+                temporary: false,
+            }],
+        };
+        let ServerMessage::EndpointControl { kind, data } = core_state_message(&state).unwrap()
+        else {
+            panic!("expected endpoint control");
+        };
+        assert_eq!(kind, CORE_STATE_KIND);
+        let decoded: EndpointCoreState = serde_json::from_str(&data).unwrap();
+        assert_eq!(decoded, state);
+        assert!(decoded.machines[0].is_connected());
+
+        let action = EndpointCoreAction::KeepTerminal {
+            address: "t5".into(),
+            place: "float".into(),
+        };
+        let super::super::ClientMessage::EndpointControl { kind, data } =
+            core_action_message(&action).unwrap()
+        else {
+            panic!("expected client endpoint control");
+        };
+        assert_eq!(kind, CORE_ACTION_KIND);
+        assert_eq!(
+            serde_json::from_str::<EndpointCoreAction>(&data).unwrap(),
+            action
+        );
+        assert_eq!(
+            serde_json::from_str::<EndpointCoreAction>(r#"{"action":"future_op"}"#).unwrap(),
+            EndpointCoreAction::Unknown
+        );
     }
 }

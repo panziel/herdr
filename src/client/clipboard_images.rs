@@ -58,8 +58,10 @@ pub(super) fn endpoint_accepts_local_images(
     remote_client_process: bool,
     endpoint_id: &super::endpoint::ClientEndpointId,
     active_surface_available: bool,
+    core_remote_terminal_focused: bool,
 ) -> bool {
-    active_surface_available && (remote_client_process || !endpoint_id.is_local())
+    active_surface_available
+        && (remote_client_process || !endpoint_id.is_local() || core_remote_terminal_focused)
 }
 
 #[cfg(unix)]

@@ -136,6 +136,8 @@ enum LoopEvent {
     Internal(AppEvent),
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
+    CoreBridge(Box<crate::core_bridge::CoreBridgeEvent>),
+    TuiControl(crate::tui_control::ControlRequest),
     RenderRequested,
 }
 
@@ -197,9 +199,9 @@ pub struct HeadlessServer {
     #[cfg_attr(windows, allow(dead_code))]
     api_server: Option<api::ServerHandle>,
     #[cfg(unix)]
-    client_listener: LocalListener,
+    client_listener: Option<LocalListener>,
     client_socket_path: PathBuf,
-    client_socket_identity: SocketFileIdentity,
+    client_socket_identity: Option<SocketFileIdentity>,
     clients: HashMap<u64, ClientConnection>,
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
@@ -256,6 +258,8 @@ pub struct HeadlessServer {
     host_shutdown_intent: crate::platform::HostShutdownIntentCell,
     #[cfg(test)]
     host_shutdown_probe: fn() -> bool,
+    /// Optional in-process herdr-core bridge and local window control runtime.
+    core_runtime: Option<crate::core_tui::InProcessCoreRuntime>,
     /// Channel for receiving server events from client connection threads.
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
@@ -324,8 +328,45 @@ impl HeadlessServer {
         api_server: Option<api::ServerHandle>,
         server_stop: ServerStop,
     ) -> io::Result<Self> {
+        Self::new_with_socket(
+            app,
+            config_diagnostics,
+            client_socket_path(),
+            api_tx,
+            api_server,
+            None,
+            server_stop,
+        )
+    }
+
+    pub(crate) fn new_core_host(
+        app: app::App,
+        config_diagnostics: &[String],
+        client_path: PathBuf,
+        core_runtime: crate::core_tui::InProcessCoreRuntime,
+        server_stop: ServerStop,
+    ) -> io::Result<Self> {
+        Self::new_with_socket(
+            app,
+            config_diagnostics,
+            client_path,
+            None,
+            None,
+            Some(core_runtime),
+            server_stop,
+        )
+    }
+
+    fn new_with_socket(
+        app: app::App,
+        config_diagnostics: &[String],
+        client_path: PathBuf,
+        api_tx: Option<api::ApiRequestSender>,
+        api_server: Option<api::ServerHandle>,
+        core_runtime: Option<crate::core_tui::InProcessCoreRuntime>,
+        server_stop: ServerStop,
+    ) -> io::Result<Self> {
         let should_quit = server_stop.flag().clone();
-        let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
 
         let listener = bind_local_listener(&client_path)?;
@@ -354,9 +395,9 @@ impl HeadlessServer {
             api_tx,
             api_server,
             #[cfg(unix)]
-            client_listener: listener,
+            client_listener: Some(listener),
             client_socket_path: client_path,
-            client_socket_identity,
+            client_socket_identity: Some(client_socket_identity),
             clients: HashMap::new(),
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
@@ -390,6 +431,7 @@ impl HeadlessServer {
             host_shutdown_intent: Default::default(),
             #[cfg(test)]
             host_shutdown_probe: crate::platform::host_shutdown_in_progress,
+            core_runtime,
             handoff_in_progress: false,
             #[cfg(unix)]
             pending_handoff_repaint_nudge: false,
@@ -491,7 +533,9 @@ impl HeadlessServer {
             }
 
             self.app.sync_focus_events();
-            self.app.sync_session_save_schedule();
+            if self.core_runtime.is_none() {
+                self.app.sync_session_save_schedule();
+            }
 
             // 4. Accept new client connections.
             self.accept_client_connections()?;
@@ -501,6 +545,41 @@ impl HeadlessServer {
                 needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
+            }
+            if let Some(core_rt) = self.core_runtime.as_mut() {
+                if !self.clients.is_empty() {
+                    core_rt.ever_had_client = true;
+                    core_rt.initial_attach_deadline = None;
+                } else if core_rt.exit_on_last_client_disconnect
+                    && (core_rt.ever_had_client
+                        || core_rt
+                            .initial_attach_deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline))
+                {
+                    if core_rt.ever_had_client {
+                        info!("last core TUI client detached; shutting down core host");
+                    } else {
+                        info!(
+                            "no core TUI client attached before timeout; shutting down core host"
+                        );
+                    }
+                    self.should_quit.store(true, Ordering::Release);
+                    continue;
+                }
+                if self.app.state.session_dirty || self.app.session_save_deadline.is_some() {
+                    self.app.state.session_dirty = false;
+                    self.app.session_save_deadline = None;
+                    core_rt.where_sync_dirty = true;
+                    core_rt.schedule_layout_save();
+                }
+                core_rt.sync_focus(&self.app);
+                core_rt.flush_where_labels_if_dirty(&self.app);
+                if core_rt
+                    .layout_save_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    core_rt.enqueue_layout_save(&self.app);
+                }
             }
             if self.should_quit.load(Ordering::Acquire) {
                 continue;
@@ -631,22 +710,77 @@ impl HeadlessServer {
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
+            let next_deadline = self
+                .core_runtime
+                .as_ref()
+                .into_iter()
+                .flat_map(|rt| [rt.layout_save_deadline, rt.initial_attach_deadline])
+                .flatten()
+                .fold(next_deadline, |deadline, pending| {
+                    Some(deadline.map_or(pending, |current| current.min(pending)))
+                });
             let event = {
-                tokio::select! {
-                    maybe_api = self.app.api_rx.recv() => match maybe_api {
-                        Some(msg) => LoopEvent::Api(Box::new(msg)),
-                        None => LoopEvent::Timer,
+                let core_rt = self.core_runtime.as_mut();
+                match core_rt {
+                    Some(rt) => tokio::select! {
+                        maybe_api = self.app.api_rx.recv() => match maybe_api {
+                            Some(msg) => LoopEvent::Api(Box::new(msg)),
+                            None => LoopEvent::Timer,
+                        },
+                        maybe_ev = self.app.event_rx.recv() => match maybe_ev {
+                            Some(ev) => LoopEvent::Internal(ev),
+                            None => LoopEvent::Timer,
+                        },
+                        maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
+                            Some(ev) => LoopEvent::ServerEvent(ev),
+                            None => LoopEvent::Timer,
+                        },
+                        maybe_core_ev = rt.bridge_events_rx.recv(), if !rt.bridge_events_closed => match maybe_core_ev {
+                            Some(ev) => LoopEvent::CoreBridge(Box::new(ev)),
+                            None => {
+                                rt.bridge_events_closed = true;
+                                LoopEvent::Timer
+                            }
+                        },
+                        maybe_ctrl = rt.control_rx.recv(), if !rt.control_closed => match maybe_ctrl {
+                            Some(req) => LoopEvent::TuiControl(req),
+                            None => {
+                                rt.control_closed = true;
+                                LoopEvent::Timer
+                            }
+                        },
+                        maybe_machines = rt.machines_rx.recv(), if !rt.machines_closed => match maybe_machines {
+                            Some(machines) => {
+                                rt.machines = machines;
+                                rt.mark_core_state_dirty();
+                                needs_render = true;
+                                needs_full_render = true;
+                                LoopEvent::Timer
+                            }
+                            None => {
+                                rt.machines_closed = true;
+                                LoopEvent::Timer
+                            }
+                        },
+                        _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
+                        _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                     },
-                    maybe_ev = self.app.event_rx.recv() => match maybe_ev {
-                        Some(ev) => LoopEvent::Internal(ev),
-                        None => LoopEvent::Timer,
+                    None => tokio::select! {
+                        maybe_api = self.app.api_rx.recv() => match maybe_api {
+                            Some(msg) => LoopEvent::Api(Box::new(msg)),
+                            None => LoopEvent::Timer,
+                        },
+                        maybe_ev = self.app.event_rx.recv() => match maybe_ev {
+                            Some(ev) => LoopEvent::Internal(ev),
+                            None => LoopEvent::Timer,
+                        },
+                        maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
+                            Some(ev) => LoopEvent::ServerEvent(ev),
+                            None => LoopEvent::Timer,
+                        },
+                        _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
+                        _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                     },
-                    maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
-                        Some(ev) => LoopEvent::ServerEvent(ev),
-                        None => LoopEvent::Timer,
-                    },
-                    _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
-                    _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
 
@@ -693,12 +827,145 @@ impl HeadlessServer {
                         needs_full_render = true;
                     }
                 }
+                LoopEvent::CoreBridge(ev) => {
+                    if let Some(mut core_rt) = self.core_runtime.take() {
+                        let refresh_where = matches!(
+                            ev.as_ref(),
+                            crate::core_bridge::CoreBridgeEvent::TerminalCreated(_)
+                                | crate::core_bridge::CoreBridgeEvent::Resynced { .. }
+                                | crate::core_bridge::CoreBridgeEvent::TerminalRestarted(_)
+                        );
+                        if core_rt.handle_bridge_event(&mut self.app, *ev).await {
+                            core_rt.mark_core_state_dirty();
+                            needs_render = true;
+                            needs_full_render = true;
+                        }
+                        if refresh_where {
+                            core_rt.where_sync_dirty = true;
+                        }
+                        self.core_runtime = Some(core_rt);
+                    }
+                }
+                LoopEvent::TuiControl(req) => {
+                    let is_mutation = req.cmd.get("do").is_some();
+                    if let Some(mut core_rt) = self.core_runtime.take() {
+                        let maybe_async_attach =
+                            match req.cmd.get("do").and_then(serde_json::Value::as_str) {
+                                Some("terminal.keep") => {
+                                    let args =
+                                        req.cmd.get("args").unwrap_or(&serde_json::Value::Null);
+                                    let addr = args
+                                        .get("terminal")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    let place = args
+                                        .get("place")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("tab");
+                                    addr.map(|a| (a.to_owned(), place.to_owned()))
+                                }
+                                Some("terminal.peek") => {
+                                    let args =
+                                        req.cmd.get("args").unwrap_or(&serde_json::Value::Null);
+                                    let addr = args
+                                        .get("terminal")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    addr.map(|a| (a.to_owned(), "float".to_owned()))
+                                }
+                                _ => None,
+                            };
+                        if let Some((addr, place)) = maybe_async_attach {
+                            if let Some(reused) = crate::tui_control::focus_existing_terminal_pane(
+                                &mut self.app,
+                                &core_rt.bridge,
+                                &addr,
+                            ) {
+                                let _ = req.reply.send(reused);
+                                core_rt.where_sync_dirty = true;
+                                core_rt.mark_core_state_dirty();
+                                core_rt.schedule_layout_save();
+                                needs_render = true;
+                                needs_full_render = true;
+                            } else if self.app.state.active.is_none() {
+                                let _ = req
+                                    .reply
+                                    .send(serde_json::json!({ "error": "当前没有活跃空间" }));
+                            } else {
+                                let (rows, cols) = self
+                                    .app
+                                    .state
+                                    .new_pane_size(crate::ui::NewPanePlacement::Alone);
+                                let pane_id = crate::layout::PaneId::alloc();
+                                let client = core_rt.bridge.client().clone();
+                                let scrollback = self.app.state.pane_scrollback_limit_bytes;
+                                let theme = self.app.state.host_terminal_theme;
+                                let events = self.app.event_tx.clone();
+                                let render_notify = self.app.render_notify.clone();
+                                let render_dirty = self.app.render_dirty.clone();
+                                let tx = self.server_event_tx.clone();
+                                let reply = req.reply;
+                                tokio::spawn(async move {
+                                    let result = crate::tui_control::prepare_live_terminal_attach(
+                                        client,
+                                        pane_id,
+                                        &addr,
+                                        rows,
+                                        cols,
+                                        scrollback,
+                                        theme,
+                                        events,
+                                        render_notify,
+                                        render_dirty,
+                                    )
+                                    .await;
+                                    if tx
+                                        .send(ServerEvent::CorePreparedAttach {
+                                            pane_id,
+                                            place,
+                                            payload: Box::new(crate::server::client_transport::PreparedAttachPayload { result }),
+                                            reply: Some(reply),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        warn!(address = %addr, "回投异步 attach 结果失败：服务端事件循环已关闭");
+                                    }
+                                });
+                            }
+                        } else {
+                            let resp = crate::tui_control::dispatch_control_request(
+                                &mut self.app,
+                                &mut core_rt.bridge,
+                                &req.cmd,
+                            );
+                            let _ = req.reply.send(resp);
+                            if is_mutation {
+                                core_rt.where_sync_dirty = true;
+                                core_rt.mark_core_state_dirty();
+                                core_rt.schedule_layout_save();
+                                needs_render = true;
+                                needs_full_render = true;
+                            }
+                        }
+                        self.core_runtime = Some(core_rt);
+                    }
+                }
                 LoopEvent::RenderRequested => {
                     if self.app.render_dirty.is_pending() {
                         needs_render = true;
                     }
                 }
             }
+        }
+
+        if let Some(mut core_rt) = self.core_runtime.take() {
+            core_rt.flush_layout_on_shutdown(&self.app).await;
+            core_rt.bridge_events_abort.abort();
+            core_rt.label_sync_abort.abort();
+            core_rt.layout_save_abort.abort();
+            core_rt.machines_abort.abort();
         }
 
         // Save session on exit.
@@ -1051,11 +1318,14 @@ impl HeadlessServer {
     /// Accepts pending client connections from the non-blocking listener.
     #[cfg(unix)]
     fn accept_client_connections(&mut self) -> io::Result<()> {
+        let Some(listener) = self.client_listener.as_ref() else {
+            return Ok(());
+        };
         if self.handoff_in_progress {
-            return reject_pending_client_connections(&self.client_listener);
+            return reject_pending_client_connections(listener);
         }
         accept_pending_client_connections(
-            &self.client_listener,
+            listener,
             &mut self.next_client_id,
             &self.should_quit,
             &self.server_event_tx,
@@ -1160,6 +1430,200 @@ impl HeadlessServer {
                         .is_some_and(|popup| popup.terminal_id.as_str() == terminal_id)
             }
         }
+    }
+
+    fn core_address_for_clipboard_target(
+        &self,
+        client_id: u64,
+        target: &protocol::ClientClipboardImageTarget,
+    ) -> Option<String> {
+        let runtime = match target {
+            protocol::ClientClipboardImageTarget::DirectTerminal => {
+                let Some(ClientConnection {
+                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
+                    ..
+                }) = self.clients.get(&client_id)
+                else {
+                    return None;
+                };
+                self.runtime_for_terminal_id_string(terminal_id)?
+            }
+            protocol::ClientClipboardImageTarget::Pane(pane_id) => {
+                let (ws_idx, runtime_pane_id) = self.app.parse_pane_id(pane_id)?;
+                self.app.state.runtime_for_pane_in_workspace(
+                    &self.app.terminal_runtimes,
+                    ws_idx,
+                    runtime_pane_id,
+                )?
+            }
+            protocol::ClientClipboardImageTarget::Popup(_) => {
+                let tid = self.app.state.popup_pane.as_ref()?.terminal_id.clone();
+                self.app.terminal_runtimes.get(&tid)?
+            }
+        };
+        runtime.herdr_core_address().map(str::to_owned)
+    }
+
+    fn handle_client_shell_core_action(
+        &mut self,
+        _client_id: u64,
+        action: crate::protocol::endpoint::EndpointCoreAction,
+    ) -> bool {
+        use crate::protocol::endpoint::EndpointCoreAction;
+        let Some(mut core_rt) = self.core_runtime.take() else {
+            return false;
+        };
+        let mut changed = false;
+        match action {
+            EndpointCoreAction::PeekTerminal { address } => {
+                if crate::tui_control::focus_existing_terminal_pane(
+                    &mut self.app,
+                    &core_rt.bridge,
+                    &address,
+                )
+                .is_some()
+                {
+                    core_rt.where_sync_dirty = true;
+                    core_rt.mark_core_state_dirty();
+                    core_rt.schedule_layout_save();
+                    changed = true;
+                } else if self.app.state.active.is_some() {
+                    let (rows, cols) = self
+                        .app
+                        .state
+                        .new_pane_size(crate::ui::NewPanePlacement::Alone);
+                    let pane_id = crate::layout::PaneId::alloc();
+                    let client = core_rt.bridge.client().clone();
+                    let scrollback = self.app.state.pane_scrollback_limit_bytes;
+                    let theme = self.app.state.host_terminal_theme;
+                    let events = self.app.event_tx.clone();
+                    let render_notify = self.app.render_notify.clone();
+                    let render_dirty = self.app.render_dirty.clone();
+                    let tx = self.server_event_tx.clone();
+                    tokio::spawn(async move {
+                        let result = crate::tui_control::prepare_live_terminal_attach(
+                            client,
+                            pane_id,
+                            &address,
+                            rows,
+                            cols,
+                            scrollback,
+                            theme,
+                            events,
+                            render_notify,
+                            render_dirty,
+                        )
+                        .await;
+                        if tx
+                            .send(ServerEvent::CorePreparedAttach {
+                                pane_id,
+                                place: "float".to_owned(),
+                                payload: Box::new(
+                                    crate::server::client_transport::PreparedAttachPayload {
+                                        result,
+                                    },
+                                ),
+                                reply: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            warn!(address = %address, "回投侧边栏 peek 结果失败：服务端事件循环已关闭");
+                        }
+                    });
+                }
+            }
+            EndpointCoreAction::KeepTerminal { address, place } => {
+                if crate::tui_control::focus_existing_terminal_pane(
+                    &mut self.app,
+                    &core_rt.bridge,
+                    &address,
+                )
+                .is_some()
+                {
+                    core_rt.where_sync_dirty = true;
+                    core_rt.mark_core_state_dirty();
+                    core_rt.schedule_layout_save();
+                    changed = true;
+                } else if self.app.state.active.is_some() {
+                    let (rows, cols) = self
+                        .app
+                        .state
+                        .new_pane_size(crate::ui::NewPanePlacement::Alone);
+                    let pane_id = crate::layout::PaneId::alloc();
+                    let client = core_rt.bridge.client().clone();
+                    let scrollback = self.app.state.pane_scrollback_limit_bytes;
+                    let theme = self.app.state.host_terminal_theme;
+                    let events = self.app.event_tx.clone();
+                    let render_notify = self.app.render_notify.clone();
+                    let render_dirty = self.app.render_dirty.clone();
+                    let tx = self.server_event_tx.clone();
+                    tokio::spawn(async move {
+                        let result = crate::tui_control::prepare_live_terminal_attach(
+                            client,
+                            pane_id,
+                            &address,
+                            rows,
+                            cols,
+                            scrollback,
+                            theme,
+                            events,
+                            render_notify,
+                            render_dirty,
+                        )
+                        .await;
+                        if tx
+                            .send(ServerEvent::CorePreparedAttach {
+                                pane_id,
+                                place,
+                                payload: Box::new(
+                                    crate::server::client_transport::PreparedAttachPayload {
+                                        result,
+                                    },
+                                ),
+                                reply: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            warn!(address = %address, "回投侧边栏 keep 结果失败：服务端事件循环已关闭");
+                        }
+                    });
+                }
+            }
+            EndpointCoreAction::OpenOnMachine { machine } => {
+                let cmd = serde_json::json!({
+                    "do": "space.new",
+                    "args": { "name": machine, "machine": machine },
+                });
+                let resp = crate::tui_control::dispatch_control_request(
+                    &mut self.app,
+                    &mut core_rt.bridge,
+                    &cmd,
+                );
+                if resp.get("error").is_some() {
+                    warn!(response = %resp, "在远程机器新建空间失败");
+                } else {
+                    core_rt.where_sync_dirty = true;
+                    core_rt.mark_core_state_dirty();
+                    core_rt.schedule_layout_save();
+                    changed = true;
+                }
+            }
+            EndpointCoreAction::ConnectMachine { machine } => {
+                let client = core_rt.bridge.client().clone();
+                let refresh_tx = core_rt.machines_refresh_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = client.machine_connect(&machine).await {
+                        warn!(machine = %machine, error = %err, "连接 herdr-core 远程机器失败");
+                    }
+                    let _ = refresh_tx.send(());
+                });
+            }
+            EndpointCoreAction::Unknown => {}
+        }
+        self.core_runtime = Some(core_rt);
+        changed
     }
 
     fn stage_client_clipboard_image(
@@ -2016,9 +2480,23 @@ impl HeadlessServer {
                     }
                 };
                 connection.shell_location = Some(location);
-                connection.shell_snapshot = Some(seed_snapshot);
+                connection.shell_snapshot = Some(seed_snapshot.clone());
                 connection.shell_agent_completions = Some(completion_projection);
                 connection.shell_agent_view = agent_view;
+                let (initial_core_state, initial_core_gen) =
+                    if let Some(rt) = self.core_runtime.as_mut() {
+                        let gen = rt.core_state_generation();
+                        let state = rt.core_state_projection(
+                            &self.app,
+                            &seed_snapshot.boot_id,
+                            seed_snapshot.revision,
+                        );
+                        (Some(state), gen)
+                    } else {
+                        (None, 0)
+                    };
+                connection.shell_core_state = initial_core_state.clone();
+                connection.shell_core_state_generation = initial_core_gen;
                 self.clients.insert(client_id, connection);
                 if self.app.state.popup_pane.is_some() && self.popup_owner_tab_id.is_none() {
                     self.popup_owner_tab_id = self.shell_tab_id_for_client(client_id);
@@ -2027,6 +2505,11 @@ impl HeadlessServer {
                     self.send_to_client(client_id, message);
                 }
                 self.send_to_client(client_id, completion_message);
+                if let Some(core_state) = initial_core_state.as_ref() {
+                    if let Ok(message) = crate::protocol::endpoint::core_state_message(core_state) {
+                        self.send_to_client(client_id, message);
+                    }
+                }
                 self.send_to_client(client_id, snapshot_message);
                 if surface_active {
                     self.foreground_client_id = Some(client_id);
@@ -2150,6 +2633,52 @@ impl HeadlessServer {
                 if !self.client_clipboard_image_target_is_valid(client_id, &target) {
                     return false;
                 }
+                if let (Some(core_rt), Some(address)) = (
+                    self.core_runtime.as_ref(),
+                    self.core_address_for_clipboard_target(client_id, &target),
+                ) {
+                    let client = core_rt.bridge.client().clone();
+                    let tx = self.server_event_tx.clone();
+                    let safe_ext = if extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+                        && !extension.is_empty()
+                    {
+                        extension
+                    } else {
+                        "bin".to_owned()
+                    };
+                    static CORE_CLIPBOARD_UPLOAD_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let seq = CORE_CLIPBOARD_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let filename = format!("clipboard-{client_id}-{seq}.{safe_ext}");
+                    tokio::spawn(async move {
+                        match client.terminal_put_bytes(&address, &filename, &data).await {
+                            Ok(put) => {
+                                info!(client_id, address = %address, path = %put.path, bytes = put.bytes, "已通过 herdr-core 上传粘贴文件");
+                                if let Err(err) = tx
+                                    .send(ServerEvent::CorePutCompleted {
+                                        client_id,
+                                        target,
+                                        expected_address: address.clone(),
+                                        path: put.path,
+                                    })
+                                    .await
+                                {
+                                    warn!(client_id, address = %address, error = %err, "投递剪贴板上传完成事件失败");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(client_id, address = %address, error = %err, "通过 herdr-core 上传粘贴文件失败");
+                                let _ = tx
+                                    .send(ServerEvent::CorePutFailed {
+                                        client_id,
+                                        message: format!("远端粘贴文件上传失败 ({address}): {err}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                    return false;
+                }
                 match self.stage_client_clipboard_image(client_id, &extension, &data) {
                     Ok(staged) => {
                         let routed = self.paste_client_clipboard_image_path(
@@ -2174,6 +2703,92 @@ impl HeadlessServer {
                         true
                     }
                 }
+            }
+            ServerEvent::CorePutCompleted {
+                client_id,
+                target,
+                expected_address,
+                path,
+            } => {
+                let current_address = self.core_address_for_clipboard_target(client_id, &target);
+                if current_address.as_deref() != Some(expected_address.as_str()) {
+                    warn!(
+                        client_id,
+                        expected_address = %expected_address,
+                        current_address = ?current_address,
+                        "远端剪贴板上传完成时目标窗格终端已变化，放弃粘贴"
+                    );
+                    false
+                } else {
+                    self.paste_client_clipboard_image_path(client_id, target, path)
+                }
+            }
+            ServerEvent::CorePutFailed { client_id, message } => {
+                let server_msg = if matches!(
+                    self.clients.get(&client_id).map(|client| &client.mode),
+                    Some(ClientConnectionMode::ClientShell)
+                ) {
+                    ServerMessage::ClientShellError { message }
+                } else {
+                    ServerMessage::Notify {
+                        kind: protocol::NotifyKind::Toast,
+                        message: "远端粘贴失败".to_owned(),
+                        body: Some(message),
+                    }
+                };
+                self.send_to_client(client_id, server_msg);
+                false
+            }
+            ServerEvent::CorePreparedAttach {
+                pane_id,
+                place,
+                payload,
+                reply,
+            } => {
+                let result = payload.result;
+                let Some(mut core_rt) = self.core_runtime.take() else {
+                    if let Ok((_, runtime)) = result {
+                        runtime.detach();
+                    }
+                    if let Some(reply_tx) = reply {
+                        let _ = reply_tx
+                            .send(serde_json::json!({ "error": "core runtime unavailable" }));
+                    }
+                    return false;
+                };
+                let (resp, changed) = match result {
+                    Ok((terminal, runtime)) => match crate::tui_control::mount_attached_terminal(
+                        &mut self.app,
+                        &mut core_rt.bridge,
+                        pane_id,
+                        terminal,
+                        runtime,
+                        &place,
+                    ) {
+                        Ok(val) => {
+                            core_rt.where_sync_dirty = true;
+                            core_rt.mark_core_state_dirty();
+                            core_rt.schedule_layout_save();
+                            (val, true)
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "挂载异步 attach 终端失败");
+                            (serde_json::json!({ "error": err }), false)
+                        }
+                    },
+                    Err(err) => {
+                        warn!(error = %err, "异步 attach 终端失败");
+                        (serde_json::json!({ "error": err }), false)
+                    }
+                };
+                if let Some(reply_tx) = reply {
+                    let _ = reply_tx.send(resp);
+                }
+                self.core_runtime = Some(core_rt);
+                changed
+            }
+            ServerEvent::ClientShellCoreAction { client_id, action } => {
+                self.handle_client_shell_core_action(client_id, action)
             }
             ServerEvent::ClientResize {
                 client_id,

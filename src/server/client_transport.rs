@@ -528,6 +528,28 @@ impl ClientWriterQueue {
     }
 }
 
+pub(crate) struct PreparedAttachPayload {
+    pub(crate) result: Result<
+        (
+            crate::terminal::TerminalState,
+            crate::terminal::TerminalRuntime,
+        ),
+        String,
+    >,
+}
+
+impl std::fmt::Debug for PreparedAttachPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.result {
+            Ok((_, runtime)) => f
+                .debug_tuple("Ok")
+                .field(&runtime.herdr_core_address())
+                .finish(),
+            Err(err) => f.debug_tuple("Err").field(err).finish(),
+        }
+    }
+}
+
 /// Internal event sent from client transport threads to the main event loop.
 #[derive(Debug)]
 pub(crate) enum ServerEvent {
@@ -584,6 +606,22 @@ pub(crate) enum ServerEvent {
         target: crate::protocol::ClientClipboardImageTarget,
         extension: String,
         data: Vec<u8>,
+    },
+    /// Completed `terminal.put*` upload to a `herdr-core` terminal.
+    CorePutCompleted {
+        client_id: u64,
+        target: crate::protocol::ClientClipboardImageTarget,
+        expected_address: String,
+        path: String,
+    },
+    /// Failed `terminal.put*` upload to a `herdr-core` terminal.
+    CorePutFailed { client_id: u64, message: String },
+    /// Async `herdr-core` terminal attach prepared off the main event loop.
+    CorePreparedAttach {
+        pane_id: crate::layout::PaneId,
+        place: String,
+        payload: Box<PreparedAttachPayload>,
+        reply: Option<tokio::sync::oneshot::Sender<serde_json::Value>>,
     },
     /// A client requested direct attach to one terminal.
     ClientAttachTerminal {
@@ -659,6 +697,11 @@ pub(crate) enum ServerEvent {
     ClientShellMouseCapture { client_id: u64, enabled: bool },
     /// The committed shell asks the server to replay presentation effects before input resumes.
     ClientShellPresentationSync { client_id: u64, token: String },
+    /// A client-owned shell triggered a `herdr-core` sidebar action.
+    ClientShellCoreAction {
+        client_id: u64,
+        action: crate::protocol::endpoint::EndpointCoreAction,
+    },
     /// A client-owned shell invoked one endpoint operation through this connection.
     ClientShellEndpointRequest {
         client_id: u64,
@@ -1489,6 +1532,18 @@ fn client_read_loop_with_endpoint_controls(
                 ServerEvent::ClientShellPresentationSync {
                     client_id,
                     token: data,
+                }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == crate::protocol::endpoint::CORE_ACTION_KIND =>
+            {
+                match serde_json::from_str::<crate::protocol::endpoint::EndpointCoreAction>(&data) {
+                    Ok(crate::protocol::endpoint::EndpointCoreAction::Unknown) => continue,
+                    Ok(action) => ServerEvent::ClientShellCoreAction { client_id, action },
+                    Err(err) => {
+                        debug!(client_id, error = %err, "忽略无法解析的 core action 控制消息");
+                        continue;
+                    }
                 }
             }
             ClientMessage::EndpointControl { kind, data } => {

@@ -102,6 +102,8 @@ pub(super) struct ShellHitMap {
     /// 本帧画出的智能体图标，呈现前需确保已上传到宿主终端。
     pub(super) agent_icon_images: Vec<crate::client::agent_icons::AgentIconImage>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
+    pub(super) core_machines: Vec<(Rect, String, bool)>,
+    pub(super) core_background_terminals: Vec<(Rect, String)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -894,6 +896,11 @@ pub(crate) struct ClientShellState {
     pub(super) machine_diagnostics: super::machine_diagnostics::MachineDiagnostics,
     pub(super) config: ClientShellConfig,
     pub(super) snapshot: Option<Box<ClientShellSnapshot>>,
+    pub(super) core_state: Option<(
+        ClientEndpointId,
+        u64,
+        crate::protocol::endpoint::EndpointCoreState,
+    )>,
     pub(super) active_snapshot_generation: Option<u64>,
     pub(super) pane_surface_generation: Option<u64>,
     pub(super) pane_surface: Option<PaneSurfaceFrame>,
@@ -1070,6 +1077,7 @@ impl ClientShellState {
             machine_diagnostics: Default::default(),
             config,
             snapshot: None,
+            core_state: None,
             active_snapshot_generation: None,
             pane_surface_generation: None,
             pane_surface: None,
@@ -1168,6 +1176,57 @@ impl ClientShellState {
             endpoint_error_deadline: None,
             dismissed_product_announcement: None,
         }
+    }
+
+    pub(crate) fn set_endpoint_core_state_for_generation(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        generation: u64,
+        core_state: crate::protocol::endpoint::EndpointCoreState,
+    ) {
+        if let Some(endpoint) = self
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+        {
+            if endpoint
+                .snapshot_generation
+                .is_some_and(|snap_gen| snap_gen != generation)
+            {
+                return;
+            }
+        }
+        if let Some((cur_ep, cur_gen, cur_state)) = &self.core_state {
+            if cur_ep == endpoint_id
+                && *cur_gen == generation
+                && cur_state.boot_id == core_state.boot_id
+                && core_state.revision < cur_state.revision
+            {
+                return;
+            }
+        }
+        self.core_state = Some((endpoint_id.clone(), generation, core_state));
+    }
+
+    pub(super) fn active_core_state(
+        &self,
+    ) -> Option<&crate::protocol::endpoint::EndpointCoreState> {
+        let (ep, gen, state) = self.core_state.as_ref()?;
+        if ep != &self.active_endpoint_id {
+            return None;
+        }
+        if self
+            .active_snapshot_generation
+            .is_some_and(|snap_gen| snap_gen != *gen)
+        {
+            return None;
+        }
+        Some(state)
+    }
+
+    pub(crate) fn focused_remote_terminal(&self) -> bool {
+        self.active_core_state()
+            .is_some_and(|state| state.focused_remote_terminal)
     }
 
     pub(super) fn resume_mobile_switcher_if_ready(&mut self) -> bool {
@@ -1278,6 +1337,7 @@ impl ClientShellState {
 
     pub(super) fn reset_endpoint_projection(&mut self) {
         self.hits = ShellHitMap::default();
+        self.core_state = None;
         self.pane_surface = None;
         self.pending_pane_surface = None;
         self.input_leases = ClientInputLeases::default();

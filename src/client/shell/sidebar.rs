@@ -226,6 +226,55 @@ pub(crate) fn render_sidebar(
         crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
     hits.sidebar_section_divider =
         crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
+    let core_machines = state
+        .core_state
+        .map(|cs| cs.machines.as_slice())
+        .unwrap_or(&[]);
+    let core_bg_terminals = state
+        .core_state
+        .map(|cs| cs.background_terminals.as_slice())
+        .unwrap_or(&[]);
+    let machines_section_height = if core_machines.is_empty() {
+        0
+    } else {
+        let raw =
+            (core_machines.len().min(4) as u16 + 1).min(workspace_area.height.saturating_sub(3));
+        if raw < 2 {
+            0
+        } else {
+            raw
+        }
+    };
+    let bg_section_height = if core_bg_terminals.is_empty() {
+        0
+    } else {
+        // 顶部保留 3 行 Agents 头部，底部保留 1 行给侧边栏折叠按钮 «。
+        let raw =
+            (core_bg_terminals.len().min(5) as u16 + 1).min(detail_area.height.saturating_sub(4));
+        if raw < 2 {
+            0
+        } else {
+            raw
+        }
+    };
+    let workspace_footer_reserved = 1 + machines_section_height;
+    let bg_footer_reserved = if bg_section_height > 0 {
+        bg_section_height + 1
+    } else {
+        0
+    };
+    let agent_detail_area = Rect::new(
+        detail_area.x,
+        detail_area.y,
+        detail_area.width,
+        detail_area.height.saturating_sub(bg_footer_reserved),
+    );
+    let bg_section_area = Rect::new(
+        detail_area.x,
+        agent_detail_area.bottom(),
+        detail_area.width,
+        bg_section_height,
+    );
     put_text(
         buffer,
         workspace_area.x,
@@ -244,7 +293,7 @@ pub(crate) fn render_sidebar(
         workspace_area.width,
         workspace_area
             .height
-            .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
+            .saturating_sub(WORKSPACE_HEADER_ROWS + workspace_footer_reserved),
     );
     hits.workspace_body = body;
     let row_heights = entries
@@ -391,7 +440,10 @@ pub(crate) fn render_sidebar(
 
     if let Some(row) = state.workspace_drop_indicator_row.filter(|row| {
         *row >= workspace_area.y.saturating_add(1)
-            && *row < workspace_area.bottom().saturating_sub(1)
+            && *row
+                < workspace_area
+                    .bottom()
+                    .saturating_sub(workspace_footer_reserved)
     }) {
         put_text(
             buffer,
@@ -401,6 +453,18 @@ pub(crate) fn render_sidebar(
             &"─".repeat(body.width as usize),
             Style::default().fg(palette.accent),
         );
+    }
+
+    if machines_section_height > 0 {
+        let machines_area = Rect::new(
+            workspace_area.x,
+            workspace_area
+                .bottom()
+                .saturating_sub(1 + machines_section_height),
+            workspace_area.width,
+            machines_section_height,
+        );
+        render_core_machines_section(buffer, machines_area, core_machines, palette, hits);
     }
 
     let footer_y = workspace_area.bottom().saturating_sub(1);
@@ -460,12 +524,21 @@ pub(crate) fn render_sidebar(
 
     super::render_agent_panel(
         buffer,
-        detail_area,
+        agent_detail_area,
         snapshot,
         config,
         state.agent_scroll,
         hits,
     );
+    if bg_section_height > 0 {
+        render_core_background_terminals_section(
+            buffer,
+            bg_section_area,
+            core_bg_terminals,
+            config,
+            hits,
+        );
+    }
 
     hits.sidebar_toggle = Rect::new(
         area.right().saturating_sub(2),
@@ -481,6 +554,125 @@ pub(crate) fn render_sidebar(
         "«",
         Style::default().fg(palette.overlay0),
     );
+}
+
+fn render_core_machines_section(
+    buffer: &mut Buffer,
+    area: Rect,
+    machines: &[crate::protocol::endpoint::EndpointCoreMachine],
+    palette: &Palette,
+    hits: &mut ShellHitMap,
+) {
+    if area.height < 2 || area.width == 0 {
+        return;
+    }
+    put_text(
+        buffer,
+        area.x,
+        area.y,
+        area.width,
+        " Machines",
+        Style::default()
+            .fg(palette.overlay0)
+            .add_modifier(Modifier::BOLD),
+    );
+    let max_rows = usize::from(area.height.saturating_sub(1));
+    for (idx, machine) in machines.iter().take(max_rows).enumerate() {
+        let rect = Rect::new(area.x, area.y + 1 + idx as u16, area.width, 1);
+        let connected = machine.is_connected();
+        let (dot, dot_color, action_glyph) = match machine.state.as_str() {
+            "connected" => ("●", palette.green, "+"),
+            "connecting" => ("○", palette.yellow, "↻"),
+            _ => ("!", palette.red, "↻"),
+        };
+        put_text(
+            buffer,
+            rect.x + 1,
+            rect.y,
+            1,
+            dot,
+            Style::default().fg(dot_color),
+        );
+        let name_width = rect.width.saturating_sub(5);
+        put_text(
+            buffer,
+            rect.x + 3,
+            rect.y,
+            name_width,
+            &machine.name,
+            Style::default().fg(if connected {
+                palette.text
+            } else {
+                palette.overlay0
+            }),
+        );
+        put_right_text(
+            buffer,
+            rect,
+            rect.y,
+            action_glyph,
+            Style::default().fg(palette.overlay0),
+        );
+        hits.core_machines
+            .push((rect, machine.name.clone(), connected));
+    }
+}
+
+fn render_core_background_terminals_section(
+    buffer: &mut Buffer,
+    area: Rect,
+    terminals: &[crate::protocol::endpoint::EndpointCoreBackgroundTerminal],
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    if area.height < 2 || area.width == 0 {
+        return;
+    }
+    let palette = &config.palette;
+    put_text(
+        buffer,
+        area.x,
+        area.y,
+        area.width,
+        &format!(" Background ({})", terminals.len()),
+        Style::default()
+            .fg(palette.overlay0)
+            .add_modifier(Modifier::BOLD),
+    );
+    let max_rows = usize::from(area.height.saturating_sub(1));
+    for (idx, term) in terminals.iter().take(max_rows).enumerate() {
+        let rect = Rect::new(area.x, area.y + 1 + idx as u16, area.width, 1);
+        put_text(
+            buffer,
+            rect.x + 1,
+            rect.y,
+            1,
+            status_icon(term.status, config.status_indicators),
+            Style::default().fg(status_color(term.status, palette)),
+        );
+        let display = match &term.machine {
+            Some(machine) => format!("{machine}/{}", term.label),
+            None => term.label.clone(),
+        };
+        let label_width = rect.width.saturating_sub(8);
+        put_text(
+            buffer,
+            rect.x + 3,
+            rect.y,
+            label_width,
+            &display,
+            Style::default().fg(palette.subtext0),
+        );
+        put_right_text(
+            buffer,
+            rect,
+            rect.y,
+            "peek",
+            Style::default().fg(palette.overlay0),
+        );
+        hits.core_background_terminals
+            .push((rect, term.address.clone()));
+    }
 }
 
 pub(crate) fn workspace_entries(
@@ -922,5 +1114,143 @@ pub(in crate::client::shell) fn render_workspace_rows(
                 buffer[(x, y)].set_bg(background);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod core_sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn core_machines_and_background_sections_record_hit_regions() {
+        let palette = Palette::catppuccin();
+        let config = ClientShellConfig::from_config(&crate::config::Config::default());
+        let mut hits = ShellHitMap::default();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 6));
+
+        let machines = vec![
+            crate::protocol::endpoint::EndpointCoreMachine {
+                name: "prod".into(),
+                host: "prod.local".into(),
+                state: "connected".into(),
+                temporary: false,
+            },
+            crate::protocol::endpoint::EndpointCoreMachine {
+                name: "dev".into(),
+                host: "dev.local".into(),
+                state: "unreachable".into(),
+                temporary: false,
+            },
+        ];
+        render_core_machines_section(
+            &mut buffer,
+            Rect::new(0, 0, 28, 3),
+            &machines,
+            &palette,
+            &mut hits,
+        );
+        assert_eq!(hits.core_machines.len(), 2);
+        assert_eq!(hits.core_machines[0].1, "prod");
+        assert!(hits.core_machines[0].2);
+        assert_eq!(hits.core_machines[1].1, "dev");
+        assert!(!hits.core_machines[1].2);
+
+        let bg = vec![crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+            address: "prod/t9".into(),
+            label: "worker".into(),
+            cwd: "/srv".into(),
+            machine: Some("prod".into()),
+            status: crate::api::schema::AgentStatus::Blocked,
+            parent: Some("t1".into()),
+        }];
+        render_core_background_terminals_section(
+            &mut buffer,
+            Rect::new(0, 3, 28, 3),
+            &bg,
+            &config,
+            &mut hits,
+        );
+        assert_eq!(hits.core_background_terminals.len(), 1);
+        assert_eq!(hits.core_background_terminals[0].1, "prod/t9");
+        let rendered: String = (0..6)
+            .map(|y| (0..28).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Machines"));
+        assert!(rendered.contains("prod"));
+        assert!(rendered.contains("Background (1)"));
+        assert!(rendered.contains("prod/worker"));
+        assert!(rendered.contains("peek"));
+    }
+
+    #[test]
+    fn expanded_sidebar_reserves_bottom_row_so_background_peek_does_not_overlap_toggle() {
+        let config = ClientShellConfig::from_config(&crate::config::Config::default());
+        let snapshot = super::super::tests::snapshot();
+        let core_state = crate::protocol::endpoint::EndpointCoreState {
+            boot_id: "b1".into(),
+            revision: 1,
+            focused_remote_terminal: false,
+            background_terminals: vec![crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                address: "t9".into(),
+                label: "bgjob".into(),
+                cwd: "/tmp".into(),
+                machine: None,
+                status: crate::api::schema::AgentStatus::Working,
+                parent: None,
+            }],
+            machines: vec![],
+        };
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 20));
+        let mut hits = ShellHitMap::default();
+        let mut workspace_scroll = 0;
+        let mut agent_scroll = 0;
+        let mut tab_scroll = 0;
+        let mut reveal_ws = false;
+        let mut reveal_tab = false;
+        let mut reveal_nav_ws = false;
+        let endpoints = [];
+        let collapsed_endpoints = HashSet::new();
+        let collapsed_groups = HashSet::new();
+        let remote_collapsed_groups = HashMap::new();
+        let diagnostics = super::super::machine_diagnostics::MachineDiagnostics::default();
+        let mut state = ShellRenderState {
+            machine_diagnostics: &diagnostics,
+            core_state: Some(&core_state),
+            endpoints: &endpoints,
+            active_endpoint_id: &ClientEndpointId::Local,
+            collapsed_endpoints: &collapsed_endpoints,
+            collapsed_groups: &collapsed_groups,
+            remote_collapsed_groups: &remote_collapsed_groups,
+            workspace_scroll: &mut workspace_scroll,
+            agent_scroll: &mut agent_scroll,
+            tab_scroll: &mut tab_scroll,
+            reveal_focused_workspace: &mut reveal_ws,
+            reveal_focused_tab: &mut reveal_tab,
+            sidebar_collapsed: false,
+            sidebar_section_split: 0.5,
+            tab_drag_insert_index: None,
+            pane_drop_tab_id: None,
+            selected_workspace_id: None,
+            reveal_navigation_workspace: &mut reveal_nav_ws,
+            dragged_workspace_id: None,
+            workspace_drop_indicator_row: None,
+        };
+        render_sidebar(
+            &mut buffer,
+            Rect::new(0, 0, 28, 20),
+            &snapshot,
+            &config,
+            &mut state,
+            &mut hits,
+        );
+        assert_eq!(hits.core_background_terminals.len(), 1);
+        let bg_rect = hits.core_background_terminals[0].0;
+        assert!(
+            bg_rect.bottom() <= hits.sidebar_toggle.y,
+            "后台终端行 {:?} 不得与折叠按钮 {:?} 重叠",
+            bg_rect,
+            hits.sidebar_toggle
+        );
     }
 }

@@ -302,6 +302,37 @@ impl Workspace {
         )
     }
 
+    // 参数列表与现有 new_with_extra_env 保持对称。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_argv(
+        initial_cwd: PathBuf,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: crate::pane::PaneShellConfig<'_>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        argv: &[String],
+    ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
+        Self::new_with_tab(
+            initial_cwd,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            events,
+            render_notify,
+            render_dirty,
+            Some(argv),
+            Vec::new(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_extra_env(
         initial_cwd: PathBuf,
@@ -448,6 +479,31 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| (tab_idx + 1).to_string()),
         )
+    }
+
+    pub(crate) fn next_tab_number(&self) -> usize {
+        self.next_public_tab_number
+    }
+
+    pub(crate) fn push_tab(&mut self, tab: Tab, focus: bool) -> usize {
+        self.next_public_tab_number = self.next_public_tab_number.max(tab.number + 1);
+        for pane_id in tab.pane_ids() {
+            self.register_public_pane(pane_id);
+        }
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        if focus {
+            self.active_tab = idx;
+        }
+        idx
+    }
+
+    pub(crate) fn register_public_pane(&mut self, pane_id: PaneId) {
+        self.public_pane_numbers.entry(pane_id).or_insert_with(|| {
+            let number = self.next_public_pane_number;
+            self.next_public_pane_number += 1;
+            number
+        });
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
@@ -1180,7 +1236,7 @@ impl Workspace {
         self.next_public_pane_number = self.next_public_pane_number.max(number + 1);
     }
 
-    fn unregister_pane(&mut self, pane_id: PaneId) {
+    pub(crate) fn unregister_pane(&mut self, pane_id: PaneId) {
         self.public_pane_numbers.remove(&pane_id);
     }
 

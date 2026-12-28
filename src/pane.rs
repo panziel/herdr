@@ -27,6 +27,7 @@ use crate::render_signal::RenderSignal;
 mod agent_detection;
 mod background_agent;
 mod cursor;
+mod herdr_core;
 mod input;
 mod kitty_keyboard;
 mod osc;
@@ -181,6 +182,25 @@ impl PaneLaunchEnv {
     pub(crate) fn without_pane_identity(mut self) -> Self {
         self.identity = PaneLaunchIdentity::OmitPane;
         self
+    }
+
+    pub(crate) fn herdr_core_env(&self) -> Vec<(String, String)> {
+        let mut pairs = self.extra.clone();
+        pairs.push((
+            crate::HERDR_ENV_VAR.to_owned(),
+            crate::HERDR_ENV_VALUE.to_owned(),
+        ));
+        if let PaneLaunchIdentity::Managed {
+            workspace_id,
+            tab_id,
+            pane_id,
+        } = &self.identity
+        {
+            pairs.push(("HERDR_WORKSPACE_ID".to_owned(), workspace_id.clone()));
+            pairs.push(("HERDR_TAB_ID".to_owned(), tab_id.clone()));
+            pairs.push(("HERDR_PANE_ID".to_owned(), pane_id.clone()));
+        }
+        pairs
     }
 }
 
@@ -1580,8 +1600,89 @@ pub struct PaneRuntime {
     detect_handle: Option<tokio::task::AbortHandle>,
 }
 
+struct PtyBytesPublishContext {
+    pane_id: PaneId,
+    terminal: Arc<PaneTerminal>,
+    response_writer: mpsc::Sender<Bytes>,
+    child_pid: Arc<AtomicU32>,
+    reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
+    content_seq: Arc<AtomicU64>,
+    content_write_lock: Arc<Mutex<()>>,
+    detection_content_seq: Arc<AtomicU64>,
+    compression_wake: TerminalCompressionWake,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<RenderSignal>,
+    events: mpsc::Sender<AppEvent>,
+    delay_rt: tokio::runtime::Handle,
+    agent_detection: AgentDetection,
+}
+
+struct PtyBytesPublishOutcome {
+    terminal_responses: Vec<Bytes>,
+    newly_reported_cwd: Option<std::path::PathBuf>,
+}
+
+fn process_and_publish_pty_bytes(
+    ctx: &PtyBytesPublishContext,
+    bytes: &[u8],
+) -> PtyBytesPublishOutcome {
+    let _content_write_guard = match ctx.content_write_lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    ctx.content_seq.fetch_add(1, Ordering::AcqRel);
+    let shell_pid = ctx.child_pid.load(Ordering::Acquire);
+    let result =
+        ctx.terminal
+            .process_pty_bytes(ctx.pane_id, shell_pid, bytes, &ctx.response_writer);
+    ctx.content_seq.fetch_add(1, Ordering::Release);
+    drop(_content_write_guard);
+    ctx.compression_wake.wake();
+    publish_terminal_bells(ctx.pane_id, result.terminal_bells, &ctx.events);
+    if ctx.agent_detection == AgentDetection::Enabled {
+        ctx.terminal
+            .queue_program_status_reports(result.program_status_reports);
+        observe_detection_content_change(bytes, &ctx.detection_content_seq);
+    }
+    let title_requested =
+        result.terminal_title_changed && ctx.render_dirty.request_terminal_title(ctx.pane_id);
+    let render_requested = result.request_render && ctx.render_dirty.request_pty(ctx.pane_id);
+    if title_requested || render_requested {
+        ctx.render_notify.notify_one();
+    }
+    if let Some(delay) = result.render_delay {
+        let render_notify = ctx.render_notify.clone();
+        let render_dirty = ctx.render_dirty.clone();
+        let pane_id = ctx.pane_id;
+        ctx.delay_rt.spawn(async move {
+            tokio::time::sleep(delay).await;
+            if render_dirty.request_pty(pane_id) {
+                render_notify.notify_one();
+            }
+        });
+    }
+    let newly_reported_cwd = result.reported_cwd.clone();
+    if let Some(cwd) = result.reported_cwd {
+        publish_reported_cwd(ctx.pane_id, cwd, &ctx.reported_cwd, &ctx.events);
+    }
+    for content in result.clipboard_writes {
+        if let Err(err) = ctx.events.try_send(AppEvent::ClipboardWrite { content }) {
+            warn!(
+                pane = ctx.pane_id.raw(),
+                err = %err,
+                "failed to queue OSC 52 clipboard write"
+            );
+        }
+    }
+    PtyBytesPublishOutcome {
+        terminal_responses: result.terminal_responses,
+        newly_reported_cwd,
+    }
+}
+
 enum PaneRuntimeIo {
     Actor(PtyIoActorHandle),
+    HerdrCore(herdr_core::HerdrCorePaneIo),
     #[cfg(test)]
     TestChannel {
         sender: mpsc::Sender<Bytes>,
@@ -1593,6 +1694,7 @@ impl PaneRuntimeIo {
     fn shutdown(&self) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.shutdown(),
+            PaneRuntimeIo::HerdrCore(io) => io.detach(),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {}
         }
@@ -1602,6 +1704,9 @@ impl PaneRuntimeIo {
     fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.duplicate_for_handoff(),
+            PaneRuntimeIo::HerdrCore(_) => Err(std::io::Error::other(
+                "herdr-core runtime does not support local PTY handoff fd",
+            )),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {
                 Err(std::io::Error::other("test runtime has no PTY master fd"))
@@ -1613,6 +1718,7 @@ impl PaneRuntimeIo {
     fn foreground_process_group_id(&self) -> Option<u32> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.foreground_process_group_id(),
+            PaneRuntimeIo::HerdrCore(_) => None,
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => None,
         }
@@ -1622,6 +1728,7 @@ impl PaneRuntimeIo {
     fn begin_handoff(&self, timeout: std::time::Duration) -> std::io::Result<()> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.begin_handoff(timeout),
+            PaneRuntimeIo::HerdrCore(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -1637,6 +1744,7 @@ impl PaneRuntimeIo {
                     actor.rollback_handoff()
                 }
             }
+            PaneRuntimeIo::HerdrCore(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -1646,8 +1754,27 @@ impl PaneRuntimeIo {
     fn release_after_commit(&self) -> std::io::Result<()> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.release_after_commit(),
+            PaneRuntimeIo::HerdrCore(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
+        }
+    }
+
+    fn allows_local_resize(&self) -> bool {
+        match self {
+            PaneRuntimeIo::Actor(_) => true,
+            PaneRuntimeIo::HerdrCore(io) => io.size_leads(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => true,
+        }
+    }
+
+    fn take_remote_resize_dirty(&self) -> bool {
+        match self {
+            PaneRuntimeIo::HerdrCore(io) => io.take_remote_resize_dirty(),
+            PaneRuntimeIo::Actor(_) => false,
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => false,
         }
     }
 
@@ -1662,6 +1789,15 @@ impl PaneRuntimeIo {
         match self {
             PaneRuntimeIo::Actor(actor) => {
                 actor.resize(
+                    rows,
+                    cols,
+                    cell_width_px,
+                    cell_height_px,
+                    terminal_responses,
+                );
+            }
+            PaneRuntimeIo::HerdrCore(io) => {
+                io.resize(
                     rows,
                     cols,
                     cell_width_px,
@@ -1688,6 +1824,7 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::Actor(actor) => {
                 actor.nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
             }
+            PaneRuntimeIo::HerdrCore(_) => {}
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {}
         }
@@ -1696,6 +1833,7 @@ impl PaneRuntimeIo {
     fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
+            PaneRuntimeIo::HerdrCore(io) => io.try_send_bytes(bytes),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
         }
@@ -1704,6 +1842,7 @@ impl PaneRuntimeIo {
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
+            PaneRuntimeIo::HerdrCore(io) => io.write_terminal_response(response),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
                 if let Some(bytes) = response() {
@@ -1729,6 +1868,9 @@ impl PaneRuntimeIo {
                     let _ = deadline;
                     actor.queue_user_input_submission(text, enter, delay)
                 }
+            }
+            PaneRuntimeIo::HerdrCore(io) => {
+                io.queue_user_input_submission(text, enter, delay, deadline)
             }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
@@ -2295,13 +2437,273 @@ impl PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
+        match &self.io {
+            PaneRuntimeIo::HerdrCore(io) => {
+                // herdr-core 托管的终端必须经 RPC 结束，跳过本地 PID 清理以免误杀同号进程。
+                io.shutdown_kill_remote();
+            }
+            _ => {
+                self.io.shutdown();
+                shutdown_pane_processes(
+                    self.pane_id,
+                    self.child_pid.load(Ordering::Acquire),
+                    self.child_wait_completed.as_deref(),
+                );
+            }
+        }
         self.preserve_processes_on_drop = true;
+    }
+
+    /// 仅断开底层 attach 流并保留 `herdr-core` 中的远端终端存活；
+    /// 对本地 PTY 仍走正常 `shutdown` 以避免孤儿进程。
+    pub fn detach(mut self) {
+        match &self.io {
+            PaneRuntimeIo::HerdrCore(io) => {
+                if let Some(handle) = self.detect_handle.take() {
+                    handle.abort();
+                }
+                self.compression.abort();
+                io.detach();
+                self.preserve_processes_on_drop = true;
+            }
+            _ => self.shutdown(),
+        }
+    }
+
+    pub fn herdr_core_address(&self) -> Option<&str> {
+        match &self.io {
+            PaneRuntimeIo::HerdrCore(io) => Some(io.address()),
+            _ => None,
+        }
+    }
+
+    pub fn set_herdr_core_focus(&self, focused: bool) {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            io.set_focus(focused);
+        }
+    }
+
+    pub fn update_herdr_core_cwd(&self, cwd: Option<std::path::PathBuf>) {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            io.set_remote_cwd(cwd);
+        }
+    }
+
+    // 与既有 PaneRuntime 构造入口保持一致的参数列表。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_herdr_core_stream(
+        pane_id: PaneId,
+        client: herdr_core_client::HerdrCoreClient,
+        stream: herdr_core_client::AttachStream,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        agent_detection: AgentDetection,
+    ) -> std::io::Result<Self> {
+        let term = stream.terminal().clone();
+        let rows = term.rows.max(MIN_PANE_ROWS);
+        let cols = term.cols.max(MIN_PANE_COLS);
+        let address = term.address.clone();
+        let initial_cwd = {
+            let cwd = term.effective_cwd();
+            (!cwd.is_empty()).then(|| std::path::PathBuf::from(cwd))
+        };
+
+        let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
+        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if crate::kitty_graphics::is_enabled() {
+            terminal
+                .enable_kitty_graphics()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
+        pane_terminal.apply_host_terminal_theme(host_terminal_theme);
+        let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
+        if !term.title.is_empty() {
+            pane_terminal.seed_terminal_title(Some(term.title.clone()));
+        }
+        let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
+        // 跨机器终端的 PID 属于远端主机，置 0 以免与本机同号进程碰撞误判。
+        let initial_pid = if address.contains('/') {
+            0
+        } else {
+            term.pid.unwrap_or(0)
+        };
+        let child_pid = Arc::new(AtomicU32::new(initial_pid));
+        let reported_cwd = Arc::new(Mutex::new(initial_cwd.clone()));
+        let remote_cwd = Arc::new(Mutex::new(initial_cwd));
+        let cwd_process_exited = Arc::new(AtomicBool::new(!term.is_live()));
+        let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
+        let content_seq = Arc::new(AtomicU64::new(0));
+        let content_write_lock = Arc::new(Mutex::new(()));
+        let detection_content_seq = Arc::new(AtomicU64::new(0));
+        let detection_authority = Arc::new(AtomicU8::new(if term.reported {
+            DetectionAuthority::Program as u8
+        } else {
+            DetectionAuthority::Process as u8
+        }));
+        let self_reported_agent_active = Arc::new(AtomicBool::new(term.reported));
+
+        let io = PaneRuntimeIo::HerdrCore(herdr_core::HerdrCorePaneIo::spawn(
+            herdr_core::HerdrCorePumpContext {
+                pane_id,
+                address,
+                client,
+                stream,
+                terminal: terminal.clone(),
+                response_writer: response_tx,
+                child_pid: child_pid.clone(),
+                reported_cwd: reported_cwd.clone(),
+                remote_cwd,
+                content_seq: content_seq.clone(),
+                content_write_lock: content_write_lock.clone(),
+                detection_content_seq: detection_content_seq.clone(),
+                compression_wake: compression.notifier(),
+                render_notify,
+                render_dirty,
+                events: events.clone(),
+                agent_detection,
+            },
+        ));
+
+        let (detect_handle, detect_reset_notify, pending_release) = match agent_detection {
+            AgentDetection::Enabled => {
+                #[cfg(unix)]
+                {
+                    let (handle, reset, release) = spawn_basic_detection_task(
+                        pane_id,
+                        child_pid.clone(),
+                        terminal.clone(),
+                        content_seq.clone(),
+                        detection_content_seq.clone(),
+                        detection_authority.clone(),
+                        self_reported_agent_active.clone(),
+                        events,
+                    );
+                    (Some(handle), reset, release)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = events;
+                    (None, Arc::new(Notify::new()), Arc::new(Mutex::new(None)))
+                }
+            }
+            AgentDetection::Disabled => (None, Arc::new(Notify::new()), Arc::new(Mutex::new(None))),
+        };
+
+        Ok(Self {
+            pane_id,
+            terminal,
+            io,
+            current_size: Cell::new((rows, cols, 0, 0)),
+            child_pid,
+            reported_cwd,
+            persistence_cwd: Mutex::new(None),
+            cwd_process_exited,
+            child_wait_completed: None,
+            kitty_keyboard_flags,
+            content_seq,
+            content_write_lock,
+            detection_content_seq,
+            detection_authority,
+            self_reported_agent_active,
+            detect_reset_notify,
+            pending_release,
+            // 默认 Drop 绝不杀掉远端终端，仅断开 attach 流。
+            preserve_processes_on_drop: true,
+            compression,
+            detect_handle,
+        })
+    }
+
+    // 与既有 PaneRuntime 构造入口保持一致的参数列表。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_herdr_core(
+        pane_id: PaneId,
+        client: herdr_core_client::HerdrCoreClient,
+        address: &str,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        agent_detection: AgentDetection,
+    ) -> std::io::Result<Self> {
+        let mut params = herdr_core_client::AttachParams::new(
+            address,
+            cols.max(MIN_PANE_COLS),
+            rows.max(MIN_PANE_ROWS),
+        );
+        params.history = Some(1000);
+        if client.hello_info().supports_size_control() {
+            params.size_control = Some(true);
+        }
+        let stream = client
+            .terminal_attach(params)
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Self::from_herdr_core_stream(
+            pane_id,
+            client,
+            stream,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            agent_detection,
+        )
+    }
+
+    // 与既有 PaneRuntime 构造入口保持一致的参数列表。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_herdr_core(
+        pane_id: PaneId,
+        client: herdr_core_client::HerdrCoreClient,
+        mut run_params: herdr_core_client::RunParams,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        agent_detection: AgentDetection,
+    ) -> std::io::Result<Self> {
+        let rows = rows.max(MIN_PANE_ROWS);
+        let cols = cols.max(MIN_PANE_COLS);
+        if run_params.size.is_none() {
+            run_params.size = Some(herdr_core_client::InitialSize { cols, rows });
+        }
+        let created = client
+            .terminal_run(&run_params)
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Self::attach_herdr_core(
+            pane_id,
+            client,
+            &created.address,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            agent_detection,
+        )
+        .await
     }
 
     #[cfg(unix)]
@@ -2867,54 +3269,25 @@ impl PaneRuntime {
             let reported_cwd = reported_cwd.clone();
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let _content_write_guard = match content_write_lock.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                content_seq.fetch_add(1, Ordering::AcqRel);
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                content_seq.fetch_add(1, Ordering::Release);
-                drop(_content_write_guard);
-                compression_wake.wake();
-                publish_terminal_bells(pane_id, result.terminal_bells, &events);
-                if agent_detection == AgentDetection::Enabled {
-                    terminal.queue_program_status_reports(result.program_status_reports);
-                    observe_detection_content_change(bytes, &detection_content_seq);
-                }
-                let title_requested =
-                    result.terminal_title_changed && render_dirty.request_terminal_title(pane_id);
-                let render_requested = result.request_render && render_dirty.request_pty(pane_id);
-                if title_requested || render_requested {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if render_dirty.request_pty(pane_id) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                if let Some(cwd) = result.reported_cwd.clone() {
-                    publish_reported_cwd(pane_id, cwd, &reported_cwd, &events);
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to send OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
+            let publish_ctx = PtyBytesPublishContext {
+                pane_id,
+                terminal,
+                response_writer,
+                child_pid,
+                reported_cwd,
+                content_seq,
+                content_write_lock,
+                detection_content_seq,
+                compression_wake,
+                render_notify,
+                render_dirty,
+                events,
+                delay_rt: rt,
+                agent_detection,
+            };
+            let on_read = Box::new(move |bytes: &[u8]| PtyReadResult {
+                terminal_responses: process_and_publish_pty_bytes(&publish_ctx, bytes)
+                    .terminal_responses,
             });
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
                 pane_id: pane_id.raw(),
@@ -3418,6 +3791,10 @@ impl PaneRuntime {
             .store(active, Ordering::Release);
     }
 
+    pub(crate) fn has_program_detection_authority(&self) -> bool {
+        self.detection_authority.load(Ordering::Acquire) == DetectionAuthority::Program as u8
+    }
+
     pub(crate) fn set_detection_authority(&self, authority: DetectionAuthority) {
         let previous = self
             .detection_authority
@@ -3445,10 +3822,13 @@ impl PaneRuntime {
 
     /// Resize if the dimensions actually changed.
     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
+        if !self.io.allows_local_resize() {
+            return;
+        }
         let rows = rows.max(MIN_PANE_ROWS);
         let cols = cols.max(MIN_PANE_COLS);
         let size = (rows, cols, cell_width_px, cell_height_px);
-        if self.current_size.get() == size {
+        if self.current_size.get() == size && !self.io.take_remote_resize_dirty() {
             return;
         }
         self.current_size.set(size);
@@ -3790,6 +4170,10 @@ impl PaneRuntime {
                 let _ = bytes;
                 Ok(())
             }
+            PaneRuntimeIo::HerdrCore(_) => {
+                let _ = bytes;
+                Ok(())
+            }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -3911,6 +4295,14 @@ impl PaneRuntime {
 
     /// Get the current working directory of the child shell process.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            return io.remote_cwd().or_else(|| {
+                self.reported_cwd
+                    .lock()
+                    .ok()
+                    .and_then(|reported_cwd| reported_cwd.clone())
+            });
+        }
         if let Some(cwd) = self
             .reported_cwd
             .lock()
@@ -3925,6 +4317,14 @@ impl PaneRuntime {
     }
 
     pub fn cwd_for_persistence(&self) -> Option<std::path::PathBuf> {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            return io.remote_cwd().or_else(|| {
+                self.reported_cwd
+                    .lock()
+                    .ok()
+                    .and_then(|reported_cwd| reported_cwd.clone())
+            });
+        }
         let pid = self.child_pid.load(Ordering::Acquire);
         let exited = self.cwd_process_exited.load(Ordering::Acquire);
         if let Some(cwd) = (!exited)
@@ -3951,6 +4351,14 @@ impl PaneRuntime {
     }
 
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            return io.remote_cwd().or_else(|| {
+                self.reported_cwd
+                    .lock()
+                    .ok()
+                    .and_then(|reported_cwd| reported_cwd.clone())
+            });
+        }
         #[cfg(unix)]
         {
             let leader_cwd = self
@@ -3968,6 +4376,14 @@ impl PaneRuntime {
 
     /// Get the current working directory of the process group controlling the pane PTY.
     pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
+        if let PaneRuntimeIo::HerdrCore(io) = &self.io {
+            return io.remote_cwd().or_else(|| {
+                self.reported_cwd
+                    .lock()
+                    .ok()
+                    .and_then(|reported_cwd| reported_cwd.clone())
+            });
+        }
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);

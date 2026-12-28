@@ -21,6 +21,90 @@ impl TerminalRuntime {
         self.0.shutdown();
     }
 
+    pub fn detach(self) {
+        self.0.detach();
+    }
+
+    pub fn herdr_core_address(&self) -> Option<&str> {
+        self.0.herdr_core_address()
+    }
+
+    pub fn set_herdr_core_focus(&self, focused: bool) {
+        self.0.set_herdr_core_focus(focused);
+    }
+
+    pub fn update_herdr_core_cwd(&self, cwd: Option<std::path::PathBuf>) {
+        self.0.update_herdr_core_cwd(cwd);
+    }
+
+    // Wrapper mirrors pane runtime construction arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attach_herdr_core(
+        pane_id: PaneId,
+        client: herdr_core_client::HerdrCoreClient,
+        address: &str,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        agent_detection: crate::pane::AgentDetection,
+    ) -> std::io::Result<Self> {
+        crate::pane::PaneRuntime::attach_herdr_core(
+            pane_id,
+            client,
+            address,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            agent_detection,
+        )
+        .await
+        .map(Self)
+    }
+
+    // Wrapper mirrors pane runtime construction arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_herdr_core(
+        pane_id: PaneId,
+        client: herdr_core_client::HerdrCoreClient,
+        run_params: herdr_core_client::RunParams,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        agent_detection: crate::pane::AgentDetection,
+    ) -> std::io::Result<Self> {
+        crate::pane::PaneRuntime::spawn_herdr_core(
+            pane_id,
+            client,
+            run_params,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            agent_detection,
+        )
+        .await
+        .map(Self)
+    }
+
     #[cfg(unix)]
     pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         self.0.duplicate_handoff_fd()
@@ -102,6 +186,42 @@ impl TerminalRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            // 跨机器创建默认 shell 时留空 argv，由远端 herdr-core 选择远端默认 shell。
+            let argv = if crate::terminal::current_target_machine().is_some()
+                || shell_config.default_shell.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                vec![shell_config.default_shell.to_owned()]
+            };
+            let run_params = crate::terminal::build_run_params(
+                Some(&cwd),
+                argv,
+                None,
+                &launch_env.herdr_core_env(),
+                backend.default_keep,
+                rows,
+                cols,
+                backend.tui_socket.as_deref(),
+            );
+            return tokio::task::block_in_place(|| {
+                backend.rt.block_on(Self::spawn_herdr_core(
+                    pane_id,
+                    backend.client,
+                    run_params,
+                    rows,
+                    cols,
+                    scrollback_limit_bytes,
+                    host_terminal_theme,
+                    host_terminal_appearance,
+                    events,
+                    render_notify,
+                    render_dirty,
+                    crate::pane::AgentDetection::Enabled,
+                ))
+            });
+        }
         crate::pane::PaneRuntime::spawn(
             pane_id,
             rows,
@@ -136,6 +256,42 @@ impl TerminalRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            // 跨机器创建默认 shell 时留空 argv，由远端 herdr-core 选择远端默认 shell。
+            let argv = if crate::terminal::current_target_machine().is_some()
+                || shell_config.default_shell.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                vec![shell_config.default_shell.to_owned()]
+            };
+            let run_params = crate::terminal::build_run_params(
+                Some(&cwd),
+                argv,
+                None,
+                &launch_env.herdr_core_env(),
+                backend.default_keep,
+                rows,
+                cols,
+                backend.tui_socket.as_deref(),
+            );
+            return tokio::task::block_in_place(|| {
+                backend.rt.block_on(Self::spawn_herdr_core(
+                    pane_id,
+                    backend.client,
+                    run_params,
+                    rows,
+                    cols,
+                    scrollback_limit_bytes,
+                    host_terminal_theme,
+                    host_terminal_appearance,
+                    events,
+                    render_notify,
+                    render_dirty,
+                    crate::pane::AgentDetection::Enabled,
+                ))
+            });
+        }
         crate::pane::PaneRuntime::spawn_with_initial_history(
             pane_id,
             rows,
@@ -171,6 +327,34 @@ impl TerminalRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            let run_params = crate::terminal::build_run_params(
+                Some(&cwd),
+                Vec::new(),
+                Some(command.to_owned()),
+                &launch_env.herdr_core_env(),
+                false,
+                rows,
+                cols,
+                backend.tui_socket.as_deref(),
+            );
+            return tokio::task::block_in_place(|| {
+                backend.rt.block_on(Self::spawn_herdr_core(
+                    pane_id,
+                    backend.client,
+                    run_params,
+                    rows,
+                    cols,
+                    scrollback_limit_bytes,
+                    host_terminal_theme,
+                    host_terminal_appearance,
+                    events,
+                    render_notify,
+                    render_dirty,
+                    agent_detection,
+                ))
+            });
+        }
         crate::pane::PaneRuntime::spawn_shell_command(
             pane_id,
             rows,
@@ -206,6 +390,34 @@ impl TerminalRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            let run_params = crate::terminal::build_run_params(
+                Some(&cwd),
+                argv.to_vec(),
+                None,
+                &launch_env.herdr_core_env(),
+                false,
+                rows,
+                cols,
+                backend.tui_socket.as_deref(),
+            );
+            return tokio::task::block_in_place(|| {
+                backend.rt.block_on(Self::spawn_herdr_core(
+                    pane_id,
+                    backend.client,
+                    run_params,
+                    rows,
+                    cols,
+                    scrollback_limit_bytes,
+                    host_terminal_theme,
+                    host_terminal_appearance,
+                    events,
+                    render_notify,
+                    render_dirty,
+                    agent_detection,
+                ))
+            });
+        }
         crate::pane::PaneRuntime::spawn_argv_command(
             pane_id,
             rows,
@@ -248,6 +460,10 @@ impl TerminalRuntime {
         &self,
     ) -> std::sync::Arc<tokio::sync::Notify> {
         self.0.agent_detection_reset_notify_for_test()
+    }
+
+    pub(crate) fn has_program_detection_authority(&self) -> bool {
+        self.0.has_program_detection_authority()
     }
 
     pub(crate) fn sync_detection_authority(&self, terminal: &super::TerminalState) {

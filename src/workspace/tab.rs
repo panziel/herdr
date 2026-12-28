@@ -11,7 +11,7 @@ use crate::pane::{PaneLaunchEnv, PaneState};
 use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalRuntimeRegistry, TerminalState};
 
-use super::floating::{FloatingLayer, FloatingPane};
+use super::floating::{FloatingLayer, FloatingPane, FloatingRect};
 
 pub(crate) type DetachedPane = (PaneId, TerminalId);
 
@@ -393,6 +393,36 @@ impl Tab {
         })
     }
 
+    /// Open an explicit argv command in a new floating pane on top of this tab's floating layer.
+    // 参数列表与现有 create_floating_pane_shell 保持对称。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_floating_pane_argv(
+        &mut self,
+        focus_new_pane: bool,
+        rows: u16,
+        cols: u16,
+        cwd: Option<PathBuf>,
+        argv: &[String],
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: crate::pane::PaneShellConfig<'_>,
+        launch_env: &PaneLaunchEnv,
+    ) -> std::io::Result<NewPane> {
+        self.spawn_floating_pane(
+            focus_new_pane,
+            rows,
+            cols,
+            cwd,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            launch_env,
+            Some(SplitCommand::Argv { argv, launch_env }),
+        )
+    }
+
     /// Open a shell in a new floating pane on top of this tab's floating layer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_floating_pane_shell(
@@ -584,6 +614,92 @@ impl Tab {
             render_notify,
             render_dirty,
         }
+    }
+
+    pub(crate) fn swap_panes(&mut self, first: PaneId, second: PaneId) -> bool {
+        self.layout.swap_panes(first, second)
+    }
+
+    pub(crate) fn from_existing_runtime(
+        number: usize,
+        root_id: PaneId,
+        terminal_id: TerminalId,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> Self {
+        let mut panes = HashMap::new();
+        panes.insert(root_id, PaneState::new(terminal_id));
+        Self {
+            custom_name: None,
+            number,
+            root_pane: root_id,
+            layout: TileLayout::from_saved(Node::Pane(root_id), root_id),
+            panes,
+            #[cfg(test)]
+            runtimes: HashMap::new(),
+            zoomed: false,
+            floating: FloatingLayer::default(),
+            events,
+            render_notify,
+            render_dirty,
+        }
+    }
+
+    pub(crate) fn split_pane_with_existing_runtime(
+        &mut self,
+        target: PaneId,
+        new_pane_id: PaneId,
+        direction: Direction,
+        terminal_id: TerminalId,
+        focus: bool,
+    ) -> bool {
+        if self.floating.contains(target) {
+            return self.add_floating_pane_with_existing_runtime(
+                new_pane_id,
+                terminal_id,
+                None,
+                false,
+                focus,
+            );
+        }
+        if !self
+            .layout
+            .insert_pane_near(target, new_pane_id, direction, 0.5, focus)
+        {
+            return false;
+        }
+        if focus {
+            self.floating.hide();
+        }
+        self.panes.insert(new_pane_id, PaneState::new(terminal_id));
+        self.zoomed = false;
+        true
+    }
+
+    pub(crate) fn add_floating_pane_with_existing_runtime(
+        &mut self,
+        new_pane_id: PaneId,
+        terminal_id: TerminalId,
+        geometry: Option<FloatingRect>,
+        pinned: bool,
+        focus: bool,
+    ) -> bool {
+        if self.panes.contains_key(&new_pane_id) {
+            return false;
+        }
+        let rect = geometry.unwrap_or_else(|| self.floating.next_rect());
+        self.floating.insert(
+            FloatingPane {
+                id: new_pane_id,
+                rect,
+                pinned,
+            },
+            focus,
+        );
+        self.panes.insert(new_pane_id, PaneState::new(terminal_id));
+        self.zoomed = false;
+        true
     }
 
     pub(crate) fn take_pane_for_move(&mut self, pane_id: PaneId) -> Option<MovedPane> {

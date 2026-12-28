@@ -1,214 +1,171 @@
 ---
 name: herdr
-description: "Control Herdr, a terminal multiplexer for coding agents. Use only when the user explicitly mentions Herdr or asks to use Herdr to inspect or control panes, tabs, workspaces, commands, or another agent. Do not use merely because a task could benefit from a background terminal, delegation, or parallel work. Requires HERDR_ENV=1."
+description: "控制运行在 herdr-core (hc) 上的 Herdr 单进程 TUI 与窗格。仅在用户明确提到 Herdr，或要求检查/控制窗格、标签页、空间、命令或其他 Agent 时使用。不要仅因任务可并行或需要后台终端而自动触发。需要 HERDR_TUI_SOCKET（或兼容模式下的 HERDR_ENV=1）。"
 ---
 
 # Herdr
 
-Herdr organizes terminals into workspaces, tabs, and panes, recognizes coding agents running inside panes, and exposes the current session through the `herdr` CLI.
+Herdr 是运行在 `herdr-core`（`hc`）上的单进程 TUI，负责把终端组织成空间（space）、标签页（tab）、平铺窗格与浮动窗格。终端进程由 `herdr-core` 托管，退出 TUI 后终端继续存活。
 
-Before issuing any control command, verify that this agent is running inside a Herdr-managed pane:
+执行任何控制命令前，先确认当前进程处于 Herdr 托管窗格内：
 
 ```bash
-test "${HERDR_ENV:-}" = 1
+test -n "${HERDR_TUI_SOCKET:-}" || test "${HERDR_ENV:-}" = 1
 ```
 
-If the check fails, say that you are not running inside Herdr and stop. Do not inspect or control the focused Herdr session from outside Herdr.
+检查失败时，告知用户当前不在 Herdr 窗格内并停止操作。不要从外部擅自操作用户正在聚焦的 Herdr 窗口。
 
-When the check passes, the `herdr` binary in `PATH` talks to the current session. Use it to inspect neighboring work, create terminal layout, start agents and commands, read output, and wait for state changes.
+## 两层职责分工
 
-## Learn the current CLI
+- `herdr` 控制窗口布局：`herdr ls`、`herdr commands`、`herdr do <command>`（默认通过环境变量 `HERDR_TUI_SOCKET` 连接当前窗口；也可用 `--control-socket <path>` 指定）。
+- `hc` 控制终端与程序交互：`hc ls`、`hc get`、`hc run`、`hc send`、`hc keys`、`hc interrupt`、`hc wait`、`hc read`、`hc put`、`hc machine ls`。
 
-The installed binary is the authority for command syntax. Start with:
+禁止执行裸 `herdr` 来探测用法，裸 `herdr` 会直接启动 TUI。查看参数以已安装二进制输出为准：
 
 ```bash
 herdr --help
+herdr commands
+hc --help
 ```
 
-Then print the relevant command group by running the group without a subcommand:
+## 发现当前状态
 
 ```bash
-herdr agent
-herdr pane
-herdr workspace
-herdr tab
-herdr worktree
-herdr terminal
-herdr notification
-herdr integration
-herdr session
-herdr machine
+herdr ls
+hc ls --json
+hc machine ls --json
 ```
 
-Do not run bare `herdr` for discovery; it launches or attaches the TUI. Do not probe a mutating nested command by omitting arguments. Commands such as `herdr workspace create` are valid with defaults and will execute.
+`herdr ls` 返回当前 TUI 布局的 JSON，包含每个空间的 `id`、每个标签页的 `id` 与每个窗格的字段：
 
-Most control commands return JSON. Read identifiers and state from those responses instead of predicting them.
+- `pane_id`：窗格 ID（如 `w1:p1`）
+- `terminal`：对应的 `herdr-core` 终端地址（如 `t1`，远程机器为 `box/t7`）
+- `name`：用户指定的窗格名
+- `cwd`：当前工作目录
+- `focused`、`floating`、`pinned`：聚焦、浮窗与置顶状态
 
-## Understand layout, panes, and agents
+所有后续命令都从 `herdr ls` 的 `pane_id` 字段或 `herdr do` 返回的 `pane` 字段读取窗格 ID，并从 `terminal` 字段读取终端地址，不要凭侧边栏顺序或示例猜测。
 
-Choose the primitive that matches the job:
+## 窗口控制命令（`herdr do`）
 
-- Workspace, tab, and pane topology organize terminal locations.
-- Pane commands control raw terminals, shells, tests, servers, input, and output.
-- Agent commands control the recognized coding agent currently occupying a pane.
-
-A pane exists whether or not it contains an agent. `agent start` requires an existing available shell pane and never creates, splits, or moves layout. Use pane commands for ordinary processes. Use agent commands when Herdr must validate agent identity or interpret `idle`, `working`, `blocked`, `done`, and `unknown` lifecycle states.
-
-Agent commands accept either a unique live agent name or the pane ID currently hosting that agent. They do not accept terminal IDs or bare agent-kind labels. Names must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Suspending an agent with Ctrl+Z and running a non-agent command preserves its identity while the exact process remains alive. This does not preserve the original identity across another recognized agent taking over. A retained identity does not mean the agent is in the foreground; inspect the pane before sending input.
-
-`idle` and `done` normally indicate the agent is ready for input; neither guarantees that an unfamiliar approval dialog was recognized or that a retained agent is in the foreground. The CLI/API uses the server's seen state to distinguish them; explicit focus commands mark the target seen, while reads do not. Each TUI client tracks viewed completions independently, so its Done badge can differ from the CLI or another client's badge. Antigravity and Grok can be idle while background tasks or subagents keep running, so a settled-state wait is not proof those jobs have finished. `blocked` means Herdr recognized an approval or question UI. `unknown` means an agent is present but Herdr cannot classify it confidently; it does not prove completion.
-
-## Use IDs and caller context
-
-Public IDs are opaque stable handles:
-
-- workspace: `w1`
-- tab: `w1:t1`
-- pane: `w1:p1`
-
-Closed tab and pane IDs are not reused. A pane moved into another workspace receives a new workspace-qualified pane ID. After `pane move`, continue with `.result.move_result.pane.pane_id` or the live agent name. The old value is reported as `.result.move_result.previous_pane_id`; only the moved process's inherited caller context keeps resolving that old ID, so do not use it as a general agent target.
-
-Herdr injects the caller's context into each managed pane:
+调用语法：
 
 ```bash
-printf '%s\n' "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" "$HERDR_PANE_ID"
+herdr do <command> [--arg value ... | '{json}']
+herdr do --control-socket <path> <command> [--arg value ... | '{json}']
 ```
 
-Prefer `--current` when a pane command should target the calling pane. An omitted `pane split` target uses the calling pane when `HERDR_PANE_ID` is available, otherwise the focused pane. Other commands may use the UI-focused pane, which can belong to the user or another client.
+参数类型约定：
 
-Discover live state with:
+- `--focus` 接受 `true` 或 `false`。
+- `--index` 接受非负整数。
+- `--argv` 接受 JSON 字符串数组，例如 `--argv '["sh","-c","ls"]'`。
+- 其余参数（`--name`、`--id`、`--pane`、`--terminal`、`--space`、`--folder`、`--direction`、`--place`、`--target`、`--machine`）按字符串传递。
+
+全部 18 条命令：
+
+| 类别 | 命令 | 参数 | 说明 |
+| --- | --- | --- | --- |
+| 空间 | `space.new` | `name?` `folder?` `argv?` `machine?` `focus?` | 新建空间 |
+| 空间 | `space.close` | `id?` | 关闭空间并结束其中终端 |
+| 空间 | `space.rename` | `id?` `name` | 重命名空间 |
+| 空间 | `space.select` | `id?` `index?` | 切换空间 |
+| 标签页 | `tab.new` | `name?` `space?` `folder?` `argv?` `machine?` `focus?` | 新建标签页 |
+| 标签页 | `tab.close` | `id?` | 关闭标签页并结束其中终端 |
+| 标签页 | `tab.rename` | `id?` `name` | 重命名标签页（空字符串清除自定义名） |
+| 标签页 | `tab.select` | `id?` `index?` | 切换标签页 |
+| 窗格 | `pane.split` | `direction?` `pane?` `terminal?` `name?` `argv?` `folder?` `machine?` `focus?` | 默认向 `right` 分屏，可选 `down` |
+| 窗格 | `pane.close` | `pane?` | 关闭窗格并结束对应 `herdr-core` 终端 |
+| 窗格 | `pane.focus` | `pane?` `terminal?` | 聚焦指定窗格或终端 |
+| 窗格 | `pane.zoom` | `pane?` | 切换窗格最大化 |
+| 窗格 | `pane.rename` | `pane?` `name` | 重命名窗格（空字符串清除） |
+| 窗格 | `pane.swap` | `pane?` `direction?` `target?` | 交换窗格位置 |
+| 终端 | `terminal.open` | `place?` `argv?` `folder?` `name?` `machine?` | 在 `tab`/`right`/`down`/`float` 打开新终端 |
+| 终端 | `terminal.keep` | `terminal` `place?` | 把后台存活的 `herdr-core` 终端收编为窗格 |
+| 终端 | `terminal.park` | `terminal?` `pane?` | 移除窗格，但保留 `herdr-core` 终端继续运行 |
+| 终端 | `terminal.peek` | `terminal` | 用浮动窗格预览存活的 `herdr-core` 终端 |
+
+## 常用工作流
+
+### 1. 在旁路窗格运行普通命令
+
+宽窗格向右分屏（`right`），窄高窗格向下分屏（`down`）。后台执行默认加 `--focus false` 并显式传入 `--folder "$PWD"`：
 
 ```bash
-herdr workspace list
-herdr tab list --workspace "$HERDR_WORKSPACE_ID"
-herdr pane current --current
-herdr pane list --workspace "$HERDR_WORKSPACE_ID"
-herdr agent list
+herdr do pane.split --direction right --folder "$PWD" --focus false
 ```
 
-Creation responses expose the IDs to use next. `workspace create` returns `.result.workspace`, `.result.tab`, and `.result.root_pane`. `tab create` returns `.result.tab` and `.result.root_pane`. `pane split` returns the new pane as `.result.pane`.
-
-IDs and live agent names are scoped to one server. Two saved SSH machines can both have `w1:p1` or an agent named `reviewer`. Selecting a machine in the TUI does not retarget commands running in your pane: without `--machine`, they still use the inherited session and socket context.
-
-To control a saved SSH machine, use the same global prefix for discovery and every later command:
+从返回的 JSON 读取 `terminal`（如 `t4`），然后通过 `hc` 发送命令、等待输出并读取结果：
 
 ```bash
-herdr --machine <label-or-id> agent list
-herdr --machine <label-or-id> pane list
-herdr --machine <label-or-id> agent prompt <remote-agent-name> "Reply with your current status." --wait --timeout 120000
+hc send t4 "just test"
+hc wait t4 --output "test result" --timeout 120
+hc read t4 --lines 120
 ```
 
-The selector must be an enabled saved profile ID or a unique, case-sensitive label, not an arbitrary SSH hostname. Commands use that profile's remote session without an open TUI. Do not combine `--machine` with `--session` or `--remote`. Discover IDs on that machine; inherited local IDs and `--current` do not identify remote panes.
+`hc wait` 用于替代 `sleep`。对普通程序用 `--output <text>`，对 Agent 协作可用 `hc wait <t>` 或 `hc wait --children any|all`。
 
-Both installations must support machine API forwarding, and the remote server must already be running and API-compatible. Forwarding never installs, starts, or restarts a server and never falls back to Local. Local configuration, session management, installation commands, and interactive attachment are not forwarded. Remote worktree paths must be absolute, `~`, or start with `~/`; plugin link paths must be absolute. A connection failure does not prove a mutation was not applied: inspect remote state before retrying.
+### 2. 启动并协调另一个 Agent
 
-`herdr machine list` lists saved connection profiles, not a cross-machine pane inventory; add `--json` for scripts. Only add, remove, enable, or disable profiles when the user asks. Removing a profile disconnects the client but does not stop remote sessions. Interactive `machine add` discovers running remote sessions and may ask the user to pick one; non-interactive setup uses the remote default session unless `--remote-session` is explicitly supplied. Use `herdr machine status [<label-or-id>] --json` to diagnose a failing machine. `herdr machine reconnect` needs the user to complete SSH authentication in their terminal; do not run it for them. Setup asks before stopping an incompatible server and defaults to No; do not approve replacement without the user's consent. Experimental handoff is not part of `machine add`.
-
-## Start and coordinate an agent
-
-Default to a sibling pane in the current tab and the current working directory. Do not create a workspace, tab, worktree, or different cwd unless the user explicitly requests that topology or location.
-
-Honor a direction requested by the user. Otherwise inspect the caller pane:
+需要直接放在当前标签页旁侧时：
 
 ```bash
-herdr pane layout --pane "$HERDR_PANE_ID"
+herdr do pane.split --direction right --folder "$PWD" --focus false --argv '["codex"]'
 ```
 
-Split a wide pane to the right and a narrow or tall pane down. Avoid repeated same-direction splits that create unusably narrow columns or short rows. Keep the user's focus in the calling pane and explicitly preserve the caller's working directory:
+也可以先用 `hc run --bg` 在后台启动，再用浮窗预览或收编进布局：
 
 ```bash
-herdr pane split --current --direction right --cwd "$PWD" --no-focus
+hc run --bg --name reviewer --cwd "$PWD" codex
+herdr do terminal.peek --terminal reviewer
 ```
 
-Replace `right` with `down` when appropriate. Read the new pane ID from `.result.pane.pane_id`.
-
-An available shell pane must be at its interactive prompt, with the shell itself in the foreground and no foreground command, editor, or agent running. Start a supported agent in that pane with a useful unique name:
+派发任务、等待回合结束与读取输出：
 
 ```bash
-herdr agent start reviewer --kind codex --pane <returned-pane-id>
+hc send reviewer "检查当前 git diff 并只报告需要修复的问题。" --wait --timeout 120
+hc read reviewer --lines 120
 ```
 
-Use the kind requested by the user. Run `herdr agent` to inspect the installed kind list and options. Pass native agent arguments only after `--`:
+交互按键与中断使用：
 
 ```bash
-herdr agent start reviewer --kind codex --pane <returned-pane-id> -- <agent-args...>
+hc keys reviewer esc
+hc keys reviewer ctrl+c
+hc interrupt reviewer
 ```
 
-A successful `agent start` returns only after Herdr detects the expected agent in the same pane and considers it ready for interactive input. If the agent is blocked during startup, the command returns `agent_not_ready` immediately but keeps the name available for `agent read` and `agent send-keys`. Wait until the agent becomes idle before prompting it. Startup defaults to a 30-second timeout.
+若 `hc send` 返回终端处于 blocked 状态，先用 `hc read` 检查确认界面并询问用户，不要盲目用 `--force` 强行输入。
 
-Submit work through the agent surface:
+### 3. 收起与找回后台终端
+
+仅想隐藏窗格但保留程序继续运行时，使用 `terminal.park`（不要用 `pane.close`）：
 
 ```bash
-herdr agent prompt reviewer "Review the current diff and report only actionable findings." --wait --timeout 120000
+herdr do terminal.park --terminal t4
 ```
 
-`agent prompt` honors the pane's live bracketed-paste mode and sends text followed by encoded Enter as one ordered submission. It reports successful submission only after both have been written; that alone does not prove the agent started a turn. For Codex on Windows, Herdr sends a paste boundary before Enter so submission does not depend on prompt size. It rejects an agent already waiting at an approval or question dialog with `agent_blocked` before sending any input. Inspect the blocked UI and ask the user before answering it. For normal agent work, `--wait` is enough: it waits for the first settled `idle`, `done`, or `blocked` state. Do not repeat those defaults with `--until`.
-
-With `--wait`, a prompt sent from a non-working state must produce observed `working` or `blocked` activity. After submission, Herdr waits up to five seconds for that activity; unrelated `idle`, `done`, or session changes do not satisfy this gate. It returns `agent_prompt_stalled` if no activity is observed, or `timeout` if the caller's timeout expires first. The caller timeout includes submission time. Without a timeout, the settled-state wait is indefinite after activity is observed. This wait tracks lifecycle state, not an individual turn; if the agent is already working, completion of the active turn may satisfy it.
-
-Use `--until` only for a state-specific workflow, such as waiting for an already-running agent to request input:
+之后可重新浮窗预览或收编回标签页/分屏：
 
 ```bash
-herdr agent wait reviewer --until blocked --timeout 120000
+herdr do terminal.peek --terminal t4
+herdr do terminal.keep --terminal t4 --place tab
 ```
 
-Without `--until`, standalone `agent wait` uses the same settled-state defaults as `agent prompt --wait`.
-
-Use logical keys for interactive agent UI controls:
+### 4. 多机器操作与传文件
 
 ```bash
-herdr agent send-keys reviewer esc
-herdr agent send-keys reviewer ctrl+c
+hc machine ls --json
+herdr do space.new --name prod --machine prod
+herdr do pane.split --direction right --machine prod --focus false
+hc put prod/t7 ./screenshot.png
 ```
 
-Herdr validates all keys before writing any bytes. Read the result through the resolved agent:
+## 安全与协作规则
 
-```bash
-herdr agent get reviewer
-herdr agent read reviewer --source recent-unwrapped --lines 120
-```
-
-If a wait fails or returns `blocked`, inspect `agent get` and `agent read` before deciding what input to send. A timeout or stalled response does not prove the prompt was never delivered; do not blindly submit it again. Use the pane surface only when raw terminal control is intentional.
-
-## Run an ordinary command in another pane
-
-Create a sibling pane with the same geometry rule, preserve the caller's working directory, and keep user focus unchanged:
-
-```bash
-herdr pane split --current --direction right --cwd "$PWD" --no-focus
-```
-
-Read the new pane ID from `.result.pane.pane_id`, then run and inspect the command:
-
-```bash
-herdr pane run <returned-pane-id> "just test"
-herdr pane wait-output <returned-pane-id> --match "test result" --timeout 120000
-herdr pane read <returned-pane-id> --source recent-unwrapped --lines 120
-```
-
-`pane run` queues command text and Enter together; success acknowledges admission, not command execution. On macOS, `pane run` and `agent start` reject a command that exceeds the terminal's current canonical line-input limit before queuing it. Wait for the interactive shell prompt before retrying. The check covers this submission, not an earlier incomplete line or a later terminal-mode change. `pane wait-output` searches the selected snapshot immediately, so output that already exists can match. Use `--match <text>` for a literal substring or `--regex <pattern>` for a Rust regular expression. Omitting `--timeout` allows an indefinite wait.
-
-Use the read source that matches the task:
-
-- `visible`: the currently rendered viewport.
-- `recent`: recent rendered output, including soft wraps.
-- `recent-unwrapped`: recent output with soft wraps joined; prefer it for logs and transcripts.
-- `detection`: the plain-text bottom-buffer snapshot used for agent detection.
-
-Use `--format ansi` when colors and terminal styling are evidence. Otherwise use text.
-
-`--lines` asks Herdr for more rows from the pane's available screen and host scrollback. Alternate-screen rows do not enter ordinary host scrollback. For supported idle agents, Herdr can collect application-owned history and restore the viewport afterward, but not every application or response can be recovered this way.
-
-If a larger recent read still does not reveal the completed response, ask the agent to write it as Markdown in a temporary directory and reply only with the file path, then read that file on the same machine. Use this only as a fallback; do not request file output in the initial prompt.
-
-## Safety and coordination rules
-
-- Use `--no-focus` for background work unless the user asked to switch context.
-- Use `--current`, an explicit pane ID, or a unique agent name. Do not rely on another client's focused pane.
-- Parse IDs from JSON responses. Do not derive them from sidebar order or examples.
-- Do not close workspaces, tabs, panes, or sessions you did not create unless the user explicitly asked. Ordinary CLI/API closes do not inherit the TUI's last-pane confirmation. `workspace close --group` closes the primary workspace and its linked worktree workspaces; never add it merely to bypass `workspace_group_close_required`.
-- Use `--trust-repository` only after the user has verified the repository. It grants per-request Git trust; it is not a routine retry for a failed worktree command.
-- Client and server versions can differ after an update. Check `herdr status` before relying on new server features. A missing method is not permission to stop or upgrade a server.
-- Never run `herdr server stop` from an active session unless the user explicitly intends to stop the server and its pane processes.
-- Never kill the main Herdr process. Use named test sessions for experiments that need an isolated server.
-- CLI server errors are JSON on stderr with exit status 1. CLI syntax errors exit with status 2.
+- 后台工作默认传 `--focus false`，避免打断用户当前焦点。
+- `pane.close`、`tab.close`、`space.close` 会结束对应的 `herdr-core` 终端；只想从画面收起时必须使用 `terminal.park`。
+- 不要关闭不是自己创建的空间、标签页、窗格或终端，除非用户明确要求。
+- 不要在活跃会话内运行 `hc server stop`，不要杀掉正在运行的 `herdr` 或 `herdr-core` 进程。
+- 若超时或 `hc wait` 提前返回，先用 `hc get <t>` 与 `hc read <t>` 检查状态，不要盲目重发同一条 prompt。
+- 仅在显式使用旧版 daemon 模式（`herdr --legacy` 或 `HERDR_LEGACY_DAEMON=1`）时，才改用旧的 `herdr pane` / `herdr agent` / `herdr workspace` 子命令。

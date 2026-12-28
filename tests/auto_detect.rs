@@ -152,7 +152,7 @@ fn spawn_herdr_auto(
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
     support::isolate_herdr_test_process(&mut cmd);
-    // No subcommand → auto-detect launch.
+    cmd.arg("--legacy");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
@@ -712,6 +712,7 @@ fn auto_detect_respects_nested_guard_before_auto_attach() {
         .unwrap_or(0);
 
     let output = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .arg("--legacy")
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("HERDR_SOCKET_PATH", &api_socket)

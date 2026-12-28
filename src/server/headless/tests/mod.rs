@@ -105,9 +105,9 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         api_tx: None,
         api_server: None,
         #[cfg(unix)]
-        client_listener: listener,
+        client_listener: Some(listener),
         client_socket_path: socket_path,
-        client_socket_identity,
+        client_socket_identity: Some(client_socket_identity),
         clients: HashMap::new(),
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
@@ -133,6 +133,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         host_shutdown_requested: Arc::new(AtomicBool::new(false)),
         host_shutdown_intent: Default::default(),
         host_shutdown_probe: crate::platform::host_shutdown_in_progress,
+        core_runtime: None,
         handoff_in_progress: false,
         #[cfg(unix)]
         pending_handoff_repaint_nudge: false,

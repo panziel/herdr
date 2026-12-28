@@ -1,3 +1,4 @@
+mod core_backend;
 mod history_read;
 mod id;
 mod runtime;
@@ -5,6 +6,10 @@ mod runtime_registry;
 pub mod state;
 mod title;
 
+pub(crate) use core_backend::{
+    active_herdr_core_backend, build_run_params, current_target_machine,
+    install_herdr_core_backend, with_target_machine, HerdrCoreBackend, HERDR_TUI_SOCKET_ENV,
+};
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;
 pub use runtime::TerminalRuntime;

@@ -55,8 +55,16 @@ impl ClientShellState {
                 && self.endpoint_status(&self.active_endpoint_id)
                     == Some(ClientEndpointStatus::Online)
         });
+        let core_state = self.core_state.as_ref().and_then(|(ep, gen, state)| {
+            (ep == &self.active_endpoint_id
+                && self
+                    .active_snapshot_generation
+                    .is_none_or(|snap_gen| snap_gen == *gen))
+            .then_some(state)
+        });
         let mut render_state = render::ShellRenderState {
             machine_diagnostics: &self.machine_diagnostics,
+            core_state,
             endpoints: &self.endpoints,
             active_endpoint_id: &self.active_endpoint_id,
             collapsed_endpoints: &self.collapsed_endpoints,
@@ -215,6 +223,13 @@ impl ClientShellState {
             _ => (None, None),
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
+        let core_state = self.core_state.as_ref().and_then(|(ep, gen, state)| {
+            (ep == &self.active_endpoint_id
+                && self
+                    .active_snapshot_generation
+                    .is_none_or(|snap_gen| snap_gen == *gen))
+            .then_some(state)
+        });
         self.hits = render::render_shell(
             &mut buffer,
             layout,
@@ -222,6 +237,7 @@ impl ClientShellState {
             &self.config,
             render::ShellRenderState {
                 machine_diagnostics: &self.machine_diagnostics,
+                core_state,
                 endpoints: &self.endpoints,
                 active_endpoint_id: &self.active_endpoint_id,
                 collapsed_endpoints: &self.collapsed_endpoints,

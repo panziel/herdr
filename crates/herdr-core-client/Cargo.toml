@@ -1,0 +1,16 @@
+[package]
+name = "herdr-core-client"
+version = "0.0.0"
+edition = "2021"
+description = "Framed JSON-RPC client and layout document store for herdr-core (hc)"
+license = "Apache-2.0"
+repository = "https://github.com/herdrdev/herdr"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+tracing = "0.1.44"

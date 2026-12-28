@@ -21,6 +21,8 @@ mod cli;
 mod client;
 mod config;
 mod copy_mode;
+mod core_bridge;
+mod core_tui;
 mod detect;
 mod events;
 use ghostty_vt as ghostty;
@@ -59,6 +61,7 @@ mod terminal_modes;
 mod terminal_notify;
 mod terminal_theme;
 mod thread_spawn;
+mod tui_control;
 mod ui;
 mod update;
 mod workspace;
@@ -546,6 +549,7 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    let explicit_legacy_session = explicit_legacy_session_from_env_and_args(&raw_args);
     let (args, remote_launch) = match remote::extract_remote_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -578,6 +582,166 @@ fn main() -> io::Result<()> {
     // Subcommands and flags (no TUI, no logging needed)
     if args.get(1).map(|s| s.as_str()) == Some("remote-client-bridge") {
         return remote::run_remote_client_bridge(&args[2..]);
+    }
+
+    if args.get(1).map(String::as_str) == Some("commands") {
+        platform::begin_cli_output();
+        match parse_commands_args(&args[2..]) {
+            Ok(true) => {
+                println!("usage: herdr commands [--help]");
+                return Ok(());
+            }
+            Ok(false) => match serde_json::to_string_pretty(&tui_control::command_listing()) {
+                Ok(out) => {
+                    println!("{out}");
+                    return Ok(());
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            },
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if args.get(1).map(String::as_str) == Some("ls") {
+        platform::begin_cli_output();
+        let sock = match parse_ls_args(&args[2..]) {
+            Ok(LsCliAction::Help) => {
+                println!("usage: herdr ls [--control-socket <path>]");
+                return Ok(());
+            }
+            Ok(LsCliAction::Run { control_socket }) => {
+                control_socket.unwrap_or_else(tui_control::default_tui_control_socket_path)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        match tui_control::send_control_request(
+            &sock,
+            &serde_json::json!({ "ls": true }),
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(reply) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string())
+                );
+                if reply.get("error").is_some() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.get(1).map(String::as_str) == Some("do") {
+        platform::begin_cli_output();
+        let (sock_opt, command, rest) = match parse_do_cli_args(&args[2..]) {
+            Ok(DoCliAction::Help) => {
+                println!("usage: herdr do [--control-socket <path>] <command> [--arg value ... | '{{json}}']");
+                return Ok(());
+            }
+            Ok(DoCliAction::Run {
+                control_socket,
+                command,
+                command_args,
+            }) => (control_socket, command, command_args),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        let sock = sock_opt.unwrap_or_else(tui_control::default_tui_control_socket_path);
+        let parsed_args = match tui_control::parse_do_args(&rest) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        let request = serde_json::json!({ "do": command, "args": parsed_args });
+        match tui_control::send_control_request(&sock, &request, std::time::Duration::from_secs(35))
+        {
+            Ok(reply) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string())
+                );
+                if reply.get("error").is_some() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.get(1).map(String::as_str) == Some("tui") {
+        match parse_tui_args(&args[2..], false) {
+            Ok(TuiCliAction::Help) => {
+                platform::begin_cli_output();
+                println!("usage: herdr tui [--hc-session <name>] [--control-socket <path>] [--layout-doc <name>]");
+                return Ok(());
+            }
+            Ok(TuiCliAction::Run {
+                hc_session,
+                control_socket,
+                layout_doc,
+            }) => {
+                let loaded_config = config::Config::load();
+                exit_if_nested_disabled(&loaded_config.config);
+                if let Err(err) = core_tui::run_core_tui(hc_session, control_socket, layout_doc) {
+                    print_core_tui_error(&err);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                platform::begin_cli_output();
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if args.get(1).map(String::as_str) == Some("core-host") {
+        match parse_tui_args(&args[2..], false) {
+            Ok(TuiCliAction::Help) => {
+                platform::begin_cli_output();
+                println!("usage: herdr core-host [--hc-session <name>] [--control-socket <path>] [--layout-doc <name>]");
+                return Ok(());
+            }
+            Ok(TuiCliAction::Run {
+                hc_session,
+                control_socket,
+                layout_doc,
+            }) => {
+                if let Err(err) = core_tui::run_core_host(hc_session, control_socket, layout_doc) {
+                    print_core_tui_error(&err);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                platform::begin_cli_output();
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        }
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("server") {
@@ -647,7 +811,7 @@ fn main() -> io::Result<()> {
         println!();
         println!("Common commands:");
         for (command, description) in [
-            ("herdr", "Launch or attach to the persistent session"),
+            ("herdr", "Launch single-process TUI on herdr-core (hc)"),
             (
                 "herdr status [server|client]",
                 "Show local client and running server status",
@@ -714,6 +878,14 @@ fn main() -> io::Result<()> {
         println!();
         println!("Advanced commands:");
         println!("  {:<32} Run as headless server", "herdr server");
+        println!(
+            "  {:<32} Run single-process TUI on herdr-core",
+            "herdr tui / herdr --core"
+        );
+        println!(
+            "  {:<32} Inspect or drive running core TUI",
+            "herdr ls | commands | do <cmd>"
+        );
         println!();
         println!("Options:");
         println!("  --session <name>    Use or create a named persistent session");
@@ -722,6 +894,11 @@ fn main() -> io::Result<()> {
         println!("  --remote-keybindings <local|server>");
         println!("                      Keybindings for --remote app attach (default: local)");
         println!("  --handoff           Opt into live handoff for update or remote attach");
+        println!("  --hc-session <name> Connect to a specific herdr-core session");
+        println!("  --control-socket <path>");
+        println!("                      Listen for `herdr ls|do` on a custom socket path");
+        println!("  --layout-doc <name> Use a custom herdr-core layout doc (default: herdr-tui)");
+        println!("  --legacy            Launch the legacy background-daemon mode");
         println!("  --default-config    Print default configuration and exit");
         println!("  --skill             Print the agent skill file and exit");
         println!("  --version, -V       Print version and exit");
@@ -730,6 +907,8 @@ fn main() -> io::Result<()> {
         println!("Config: {}", config::config_path().display());
         println!("Logs:   {}", logging::help_log_paths_summary());
         println!("Env:    HERDR_CONFIG_PATH overrides config file path");
+        println!("        HERDR_LAYOUT_DOC overrides default layout doc name");
+        println!("        HERDR_LEGACY_DAEMON=1 defaults to legacy daemon mode");
         println!("Home:   https://herdr.dev");
         println!();
         println!("{}", cli::AGENT_HELP_FOOTER);
@@ -754,8 +933,54 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // Reject unknown flags
+    if let Some(remote_launch) = remote_launch {
+        let remote_target = remote_launch.target.clone();
+        if let Err(err) = remote::run_remote(remote_launch) {
+            eprintln!("error: {err}");
+            remote::print_remote_error_hint(&err, &remote_target);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let legacy_requested = should_use_legacy_daemon(
+        &args[1..],
+        explicit_legacy_session,
+        std::env::var("HERDR_LEGACY_DAEMON").ok().as_deref(),
+    );
+
+    if !legacy_requested {
+        match parse_tui_args(&args[1..], true) {
+            Ok(TuiCliAction::Help) => {
+                platform::begin_cli_output();
+                println!("usage: herdr [--hc-session <name>] [--control-socket <path>] [--layout-doc <name>]");
+                return Ok(());
+            }
+            Ok(TuiCliAction::Run {
+                hc_session,
+                control_socket,
+                layout_doc,
+            }) => {
+                let loaded_config = config::Config::load();
+                exit_if_nested_disabled(&loaded_config.config);
+                if let Err(err) = core_tui::run_core_tui(hc_session, control_socket, layout_doc) {
+                    print_core_tui_error(&err);
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                platform::begin_cli_output();
+                eprintln!("error: {err}");
+                eprintln!("run 'herdr --help' for usage");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Legacy daemon mode: validate flags and delegate to auto_detect_launch.
     let known_flags = [
+        "--legacy",
         "--session",
         "--machine",
         "--remote",
@@ -778,6 +1003,11 @@ fn main() -> io::Result<()> {
             && ![
                 "server",
                 "client",
+                "tui",
+                "core-host",
+                "ls",
+                "commands",
+                "do",
                 "remote-client-bridge",
                 "update",
                 "status",
@@ -798,16 +1028,6 @@ fn main() -> io::Result<()> {
         }
     }
 
-    if let Some(remote_launch) = remote_launch {
-        let remote_target = remote_launch.target.clone();
-        if let Err(err) = remote::run_remote(remote_launch) {
-            eprintln!("error: {err}");
-            remote::print_remote_error_hint(&err, &remote_target);
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
     let loaded_config = config::Config::load();
     exit_if_nested_disabled(&loaded_config.config);
 
@@ -818,6 +1038,221 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LsCliAction {
+    Help,
+    Run {
+        control_socket: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DoCliAction {
+    Help,
+    Run {
+        control_socket: Option<std::path::PathBuf>,
+        command: String,
+        command_args: Vec<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TuiCliAction {
+    Help,
+    Run {
+        hc_session: Option<String>,
+        control_socket: Option<std::path::PathBuf>,
+        layout_doc: Option<String>,
+    },
+}
+
+fn take_required_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
+    let token = &args[*idx];
+    let prefix = format!("{flag}=");
+    if let Some(val) = token.strip_prefix(&prefix) {
+        if val.is_empty() {
+            return Err(format!("参数 {flag} 缺少值"));
+        }
+        return Ok(val.to_owned());
+    }
+    let Some(next) = args.get(*idx + 1) else {
+        return Err(format!("参数 {flag} 缺少值"));
+    };
+    if next.is_empty() || next.starts_with('-') {
+        return Err(format!("参数 {flag} 需要有效值，实际收到: {next}"));
+    }
+    *idx += 1;
+    Ok(next.clone())
+}
+
+fn parse_commands_args(args: &[String]) -> Result<bool, String> {
+    if args.is_empty() {
+        return Ok(false);
+    }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return Ok(true);
+    }
+    Err(format!("commands 不接受参数: {}", args.join(" ")))
+}
+
+fn parse_ls_args(args: &[String]) -> Result<LsCliAction, String> {
+    let mut control_socket = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(LsCliAction::Help);
+        }
+        if arg == "--control-socket" || arg.starts_with("--control-socket=") {
+            control_socket = Some(std::path::PathBuf::from(take_required_flag_value(
+                args,
+                &mut idx,
+                "--control-socket",
+            )?));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option: {arg}"));
+        } else {
+            return Err(format!("unknown command: {arg}"));
+        }
+        idx += 1;
+    }
+    Ok(LsCliAction::Run { control_socket })
+}
+
+fn explicit_legacy_session_from_env_and_args(raw_args: &[String]) -> bool {
+    let has_env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    session::explicit_session_requested()
+        || has_env("HERDR_SESSION")
+        || has_env("HERDR_SOCKET_PATH")
+        || has_env("HERDR_CLIENT_SOCKET_PATH")
+        || raw_args
+            .iter()
+            .skip(1)
+            .any(|a| a == "--session" || a.starts_with("--session="))
+        || raw_args
+            .windows(2)
+            .any(|pair| pair[0] == "session" && pair[1] == "attach")
+}
+
+fn should_use_legacy_daemon(
+    args: &[String],
+    explicit_legacy_session: bool,
+    legacy_env: Option<&str>,
+) -> bool {
+    // 显式单进程 core 启动标志优先级高于继承的 HERDR_SOCKET_PATH / HERDR_LEGACY_DAEMON=1。
+    let has_explicit_core_flag = args.iter().any(|a| {
+        a == "--core"
+            || a == "--hc-session"
+            || a.starts_with("--hc-session=")
+            || a == "--control-socket"
+            || a.starts_with("--control-socket=")
+            || a == "--layout-doc"
+            || a.starts_with("--layout-doc=")
+    });
+    if has_explicit_core_flag {
+        return false;
+    }
+    explicit_legacy_session || args.iter().any(|a| a == "--legacy") || legacy_env == Some("1")
+}
+
+fn print_core_tui_error(err: &std::io::Error) {
+    let message = err.to_string();
+    eprintln!("error: {message}");
+    if message.contains("herdr-core") || message.contains("hc") {
+        eprintln!(
+            "hint: 可使用 'herdr --legacy' 或设置 HERDR_LEGACY_DAEMON=1 回退到旧版 daemon 模式"
+        );
+    }
+}
+
+fn parse_do_cli_args(args: &[String]) -> Result<DoCliAction, String> {
+    let mut control_socket = None;
+    let mut command: Option<String> = None;
+    let mut command_args = Vec::new();
+    let mut after_double_dash = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if !after_double_dash && command.is_none() && (arg == "--help" || arg == "-h") {
+            return Ok(DoCliAction::Help);
+        }
+        if !after_double_dash && (arg == "--control-socket" || arg.starts_with("--control-socket="))
+        {
+            control_socket = Some(std::path::PathBuf::from(take_required_flag_value(
+                args,
+                &mut idx,
+                "--control-socket",
+            )?));
+        } else if command.is_none() {
+            if arg.starts_with('-') {
+                return Err(format!("期望命令名，实际收到选项: {arg}"));
+            }
+            command = Some(arg.clone());
+        } else {
+            command_args.push(arg.clone());
+        }
+        idx += 1;
+    }
+    let Some(command) = command else {
+        return Err(
+            "usage: herdr do [--control-socket <path>] <command> [--arg value ... | '{json}']"
+                .into(),
+        );
+    };
+    Ok(DoCliAction::Run {
+        control_socket,
+        command,
+        command_args,
+    })
+}
+
+fn parse_tui_args(args: &[String], allow_core_flag: bool) -> Result<TuiCliAction, String> {
+    let mut hc_session = None;
+    let mut control_socket = None;
+    let mut layout_doc = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(TuiCliAction::Help);
+        }
+        if allow_core_flag && arg == "--core" {
+            idx += 1;
+            continue;
+        }
+        if arg == "--hc-session" || arg.starts_with("--hc-session=") {
+            hc_session = Some(take_required_flag_value(args, &mut idx, "--hc-session")?);
+        } else if arg == "--control-socket" || arg.starts_with("--control-socket=") {
+            control_socket = Some(std::path::PathBuf::from(take_required_flag_value(
+                args,
+                &mut idx,
+                "--control-socket",
+            )?));
+        } else if arg == "--layout-doc" || arg.starts_with("--layout-doc=") {
+            layout_doc = Some(take_required_flag_value(args, &mut idx, "--layout-doc")?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option: {arg}"));
+        } else {
+            return Err(format!("unknown command: {arg}"));
+        }
+        idx += 1;
+    }
+    Ok(TuiCliAction::Run {
+        hc_session,
+        control_socket,
+        layout_doc,
+    })
 }
 
 #[cfg(test)]
@@ -899,5 +1334,144 @@ mod tests {
             args_as_utf8(args).unwrap_err(),
             "argument 2 is not valid UTF-8"
         );
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|i| (*i).to_owned()).collect()
+    }
+
+    #[test]
+    fn core_cli_parsers_handle_help_missing_values_and_ordering() {
+        assert_eq!(parse_commands_args(&[]), Ok(false));
+        assert_eq!(parse_commands_args(&s(&["--help"])), Ok(true));
+        assert!(parse_commands_args(&s(&["extra"])).is_err());
+
+        assert_eq!(parse_ls_args(&s(&["--help"])), Ok(LsCliAction::Help));
+        assert!(parse_ls_args(&s(&["--control-socket"])).is_err());
+        assert!(parse_ls_args(&s(&["--control-socket="])).is_err());
+        assert!(parse_ls_args(&s(&["--control-socket", "--other"])).is_err());
+        assert!(parse_ls_args(&s(&["--unknown"])).is_err());
+        assert_eq!(
+            parse_ls_args(&s(&["--control-socket", "/tmp/a.sock"])),
+            Ok(LsCliAction::Run {
+                control_socket: Some("/tmp/a.sock".into()),
+            })
+        );
+
+        assert_eq!(parse_do_cli_args(&s(&["--help"])), Ok(DoCliAction::Help));
+        assert!(parse_do_cli_args(&[]).is_err());
+        assert!(parse_do_cli_args(&s(&["pane.split", "--control-socket"])).is_err());
+        assert!(parse_do_cli_args(&s(&["--unknown", "pane.split"])).is_err());
+        assert_eq!(
+            parse_do_cli_args(&s(&[
+                "--control-socket",
+                "/tmp/a.sock",
+                "pane.split",
+                "--direction",
+                "right"
+            ])),
+            Ok(DoCliAction::Run {
+                control_socket: Some("/tmp/a.sock".into()),
+                command: "pane.split".into(),
+                command_args: s(&["--direction", "right"]),
+            })
+        );
+        assert_eq!(
+            parse_do_cli_args(&s(&[
+                "pane.split",
+                "--direction",
+                "down",
+                "--control-socket=/tmp/b.sock"
+            ])),
+            Ok(DoCliAction::Run {
+                control_socket: Some("/tmp/b.sock".into()),
+                command: "pane.split".into(),
+                command_args: s(&["--direction", "down"]),
+            })
+        );
+
+        assert_eq!(
+            parse_tui_args(&s(&["--help"]), false),
+            Ok(TuiCliAction::Help)
+        );
+        assert!(
+            parse_tui_args(&s(&["--hc-session", "--control-socket", "/tmp/x"]), false).is_err()
+        );
+        assert!(parse_tui_args(&s(&["--bogus"]), false).is_err());
+        assert!(parse_tui_args(&s(&["--core"]), false).is_err());
+        assert!(parse_tui_args(&s(&["--layout-doc"]), false).is_err());
+        assert_eq!(
+            parse_tui_args(&[], true),
+            Ok(TuiCliAction::Run {
+                hc_session: None,
+                control_socket: None,
+                layout_doc: None,
+            })
+        );
+        assert_eq!(
+            parse_tui_args(
+                &s(&[
+                    "--core",
+                    "--hc-session=s1",
+                    "--control-socket",
+                    "/tmp/c",
+                    "--layout-doc",
+                    "herdr-app",
+                ]),
+                true
+            ),
+            Ok(TuiCliAction::Run {
+                hc_session: Some("s1".into()),
+                control_socket: Some("/tmp/c".into()),
+                layout_doc: Some("herdr-app".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_do_cli_args_preserves_control_socket_after_command() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_do_cli_args(&s(&["pane.rename", "--name=--control-socket"])),
+            Ok(DoCliAction::Run {
+                control_socket: None,
+                command: "pane.rename".into(),
+                command_args: s(&["--name=--control-socket"]),
+            })
+        );
+        assert_eq!(
+            parse_do_cli_args(&s(&["pane.rename", "--", "--name", "--control-socket"])),
+            Ok(DoCliAction::Run {
+                control_socket: None,
+                command: "pane.rename".into(),
+                command_args: s(&["--name", "--control-socket"]),
+            })
+        );
+    }
+
+    #[test]
+    fn should_use_legacy_daemon_lets_core_flag_override_legacy_env() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert!(!should_use_legacy_daemon(&s(&["--core"]), false, Some("1")));
+        assert!(!should_use_legacy_daemon(&s(&["--core"]), true, Some("1")));
+        assert!(!should_use_legacy_daemon(
+            &s(&["--hc-session", "s1"]),
+            true,
+            Some("1")
+        ));
+        assert!(!should_use_legacy_daemon(
+            &s(&["--control-socket=/tmp/tui.sock"]),
+            true,
+            None
+        ));
+        assert!(!should_use_legacy_daemon(
+            &s(&["--layout-doc", "custom"]),
+            true,
+            None
+        ));
+        assert!(should_use_legacy_daemon(&[], false, Some("1")));
+        assert!(should_use_legacy_daemon(&[], true, None));
+        assert!(should_use_legacy_daemon(&s(&["--legacy"]), false, None));
+        assert!(!should_use_legacy_daemon(&[], false, None));
     }
 }

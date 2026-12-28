@@ -940,7 +940,7 @@ fn federated_launch_opens_local_directly_while_saved_ssh_is_unavailable() {
         );
 
         // Exercise both auto-start and a subsequent attach to the healthy Local server.
-        for args in [&[][..], &["client"][..]] {
+        for args in [&["--legacy"][..], &["client"][..]] {
             let client = spawn_client_process_with_args_and_env(
                 &config_home,
                 &runtime_dir,

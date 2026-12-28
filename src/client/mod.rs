@@ -58,6 +58,7 @@ use transport::*;
 
 #[cfg(test)]
 pub(crate) use shell::{ClientShellConfig, ClientShellState};
+pub(crate) use startup::run_client_with_stream;
 pub use startup::{run_client, run_terminal_attach};
 pub use terminal_sessions::{run_terminal_session_control, run_terminal_session_observe};
 
@@ -176,6 +177,8 @@ fn negotiated_surface_decoder(
 fn run_client_with_mode(
     attach_request: Option<(String, bool)>,
     attach_escape: Option<AttachEscapeState>,
+    socket_override: Option<std::path::PathBuf>,
+    stream_override: Option<crate::ipc::LocalStream>,
     log_message: &'static str,
 ) -> io::Result<()> {
     init_logging();
@@ -187,7 +190,8 @@ fn run_client_with_mode(
     #[cfg(not(windows))]
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let client_rendered_shell = attach_request.is_none();
-    let socket_path = client_socket_path();
+    let in_process_core_mode = socket_override.is_some() || stream_override.is_some();
+    let socket_path = socket_override.unwrap_or_else(client_socket_path);
     let keybinding_source = client_shell_keybinding_source();
     let startup_config_diagnostic =
         if keybinding_source == shell::ClientShellKeybindingSource::Endpoint {
@@ -234,26 +238,31 @@ fn run_client_with_mode(
     crate::logging::startup("client");
     info!(path = %socket_path.display(), "{log_message}");
 
-    let endpoint_catalog = if client_rendered_shell && !is_remote_client_process() {
-        endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
-            warn!(%error, "saved SSH endpoint catalog is unavailable");
+    let endpoint_catalog =
+        if client_rendered_shell && !is_remote_client_process() && !in_process_core_mode {
+            endpoint::EndpointCatalog::load().unwrap_or_else(|error| {
+                warn!(%error, "saved SSH endpoint catalog is unavailable");
+                endpoint::EndpointCatalog::default()
+            })
+        } else {
             endpoint::EndpointCatalog::default()
-        })
-    } else {
-        endpoint::EndpointCatalog::default()
-    };
+        };
     let federated = endpoint_catalog.has_enabled_ssh();
 
-    let initial_stream = match crate::ipc::connect_local_stream(&socket_path) {
-        Ok(stream) => Some(stream),
-        Err(error) if federated => {
-            warn!(%error, "Local is unavailable; keeping saved machines available");
-            None
-        }
-        Err(error) => {
-            return Err(io::Error::other(
-                ClientError::ConnectionFailed(error).to_string(),
-            ));
+    let initial_stream = if let Some(stream) = stream_override {
+        Some(stream)
+    } else {
+        match crate::ipc::connect_local_stream(&socket_path) {
+            Ok(stream) => Some(stream),
+            Err(error) if federated => {
+                warn!(%error, "Local is unavailable; keeping saved machines available");
+                None
+            }
+            Err(error) => {
+                return Err(io::Error::other(
+                    ClientError::ConnectionFailed(error).to_string(),
+                ));
+            }
         }
     };
 
@@ -363,6 +372,8 @@ fn run_client_with_mode(
         run_client_loop(
             initial,
             endpoint_catalog,
+            socket_path,
+            in_process_core_mode,
             cols,
             rows,
             cell_width_px,
@@ -394,6 +405,9 @@ fn run_client_with_mode(
             terminal_restore_failed && matches!(&err, ClientError::ConnectionLost(_));
         if detached || connection_lost_during_terminal_hangup {
             return Ok(());
+        }
+        if in_process_core_mode {
+            return Err(io::Error::other(err.to_string()));
         }
 
         std::process::exit(1);
@@ -436,9 +450,13 @@ fn graphics_owner_is_active(
 /// - resize poller thread → sends resize events to main loop
 /// - server reader thread → reads ServerMessages and sends to main loop
 /// - main loop: coordinates input, output, and server communication
+// 与既有 run_client_loop 内部状态传递保持一致。
+#[allow(clippy::too_many_arguments)]
 async fn run_client_loop(
     initial: Option<(LocalStream, handshake::HandshakeResult)>,
     mut endpoint_catalog: endpoint::EndpointCatalog,
+    socket_path: std::path::PathBuf,
+    in_process_core_mode: bool,
     cols: u16,
     rows: u16,
     initial_cell_width_px: u32,
@@ -658,7 +676,7 @@ async fn run_client_loop(
         endpoint::EndpointSupervisors::new(&endpoint_catalog.ssh, std::time::Instant::now());
     if federated {
         supervisors.add_local(
-            client_socket_path(),
+            socket_path.clone(),
             write_stream
                 .connection(&endpoint::ClientEndpointId::Local)
                 .map(|connection| connection.generation),
@@ -678,7 +696,11 @@ async fn run_client_loop(
     let mut pending_activation: Option<endpoint::PendingEndpointActivation> = None;
     let mut scheduled_activation = None;
     let mut pending_catalog: Option<Result<Vec<endpoint::SavedSshEndpoint>, String>> = None;
-    if state.shell.is_some() && !is_remote_client && state.attach_escape.is_none() {
+    if state.shell.is_some()
+        && !is_remote_client
+        && !in_process_core_mode
+        && state.attach_escape.is_none()
+    {
         catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
     }
 
@@ -696,14 +718,20 @@ async fn run_client_loop(
     while !should_quit.load(Ordering::Acquire) {
         if pending_activation.is_none() {
             if let Some(reload) = pending_catalog.take() {
+                if in_process_core_mode {
+                    continue;
+                }
                 match reload {
                     Ok(profiles) => {
                         let now = std::time::Instant::now();
-                        if !federated && profiles.iter().any(|profile| profile.enabled) {
+                        if !in_process_core_mode
+                            && !federated
+                            && profiles.iter().any(|profile| profile.enabled)
+                        {
                             // Keep Local recovery once enabled, even after removing the last SSH profile.
                             federated = true;
                             supervisors.add_local(
-                                client_socket_path(),
+                                socket_path.clone(),
                                 write_stream
                                     .connection(&endpoint::ClientEndpointId::Local)
                                     .map(|connection| connection.generation),
@@ -866,10 +894,15 @@ async fn run_client_loop(
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
+                let core_remote_focused = state
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.focused_remote_terminal());
                 let image_bridge_active = endpoint_accepts_local_images(
                     is_remote_client,
                     write_stream.active_id(),
                     write_stream.active_surface_available(),
+                    core_remote_focused,
                 );
                 if state.shell.is_some() {
                     if will_query_host_cell_size {
@@ -1185,10 +1218,15 @@ async fn run_client_loop(
             }
             #[cfg(windows)]
             ClientLoopEvent::StdinEvents(events) => {
+                let core_remote_focused = state
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.focused_remote_terminal());
                 let image_bridge_active = endpoint_accepts_local_images(
                     is_remote_client,
                     write_stream.active_id(),
                     write_stream.active_surface_available(),
+                    core_remote_focused,
                 );
                 if state.shell.is_some() {
                     if events.iter().any(|event| {
@@ -2155,6 +2193,17 @@ async fn run_client_loop(
                                         generation,
                                         projection,
                                     );
+                                }
+                                continue;
+                            }
+                            Ok(endpoint::EndpointControlMessage::CoreState(core_state)) => {
+                                if let Some(shell) = state.shell.as_mut() {
+                                    shell.set_endpoint_core_state_for_generation(
+                                        &endpoint_id,
+                                        generation,
+                                        core_state,
+                                    );
+                                    state.request_repaint();
                                 }
                                 continue;
                             }

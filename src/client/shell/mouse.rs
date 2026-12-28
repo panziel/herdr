@@ -1887,6 +1887,23 @@ impl ClientShellState {
                 if !self.config.mouse_capture {
                     return;
                 }
+                if let Some((_, addr)) = self
+                    .hits
+                    .core_background_terminals
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .cloned()
+                {
+                    if let Ok(msg) = crate::protocol::endpoint::core_action_message(
+                        &crate::protocol::endpoint::EndpointCoreAction::KeepTerminal {
+                            address: addr,
+                            place: "tab".to_owned(),
+                        },
+                    ) {
+                        outcome.requests.push(msg);
+                    }
+                    return;
+                }
                 let workspace_id = (!self.sidebar_collapsed)
                     .then(|| self.active_endpoint_workspace_at(point))
                     .flatten();
@@ -2189,6 +2206,48 @@ impl ClientShellState {
                     return;
                 }
                 if self.handle_endpoint_agent_click(point, outcome) {
+                    return;
+                }
+                if let Some((_, machine, connected)) = self
+                    .hits
+                    .core_machines
+                    .iter()
+                    .find(|(rect, _, _)| super::contains(*rect, point))
+                    .cloned()
+                {
+                    let action = if connected {
+                        crate::protocol::endpoint::EndpointCoreAction::OpenOnMachine { machine }
+                    } else {
+                        crate::protocol::endpoint::EndpointCoreAction::ConnectMachine { machine }
+                    };
+                    if let Ok(msg) = crate::protocol::endpoint::core_action_message(&action) {
+                        outcome.requests.push(msg);
+                    }
+                    return;
+                }
+                if let Some((_, addr)) = self
+                    .hits
+                    .core_background_terminals
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .cloned()
+                {
+                    let action = if mouse
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::SHIFT)
+                    {
+                        crate::protocol::endpoint::EndpointCoreAction::KeepTerminal {
+                            address: addr,
+                            place: "tab".to_owned(),
+                        }
+                    } else {
+                        crate::protocol::endpoint::EndpointCoreAction::PeekTerminal {
+                            address: addr,
+                        }
+                    };
+                    if let Ok(msg) = crate::protocol::endpoint::core_action_message(&action) {
+                        outcome.requests.push(msg);
+                    }
                     return;
                 }
                 let agent_pane_id = self

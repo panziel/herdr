@@ -56,7 +56,9 @@ impl HeadlessServer {
 
         self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
-        let _ = reject_pending_client_connections(&self.client_listener);
+        if let Some(listener) = &self.client_listener {
+            let _ = reject_pending_client_connections(listener);
+        }
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
@@ -177,7 +179,9 @@ impl HeadlessServer {
         } else {
             let _ = std::fs::remove_file(crate::api::socket_path());
         }
-        let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
+        if let Some(identity) = &self.client_socket_identity {
+            let _ = remove_socket_file_if_owned(&self.client_socket_path, identity);
+        }
         if let Err(err) = crate::server::handoff::wait_ready(&mut stream) {
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
@@ -258,9 +262,9 @@ impl HeadlessServer {
         listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
 
         self.api_server = Some(api_server);
-        self.client_listener = listener;
+        self.client_listener = Some(listener);
         self.client_socket_path = client_path;
-        self.client_socket_identity = client_socket_identity;
+        self.client_socket_identity = Some(client_socket_identity);
         Ok(())
     }
 
@@ -335,6 +339,12 @@ impl HeadlessServer {
     pub(super) async fn complete_shutdown(&mut self) -> io::Result<()> {
         info!("completing server shutdown");
         self.reject_late_client_connections().await;
+        // Stop accepting new clients before flushing core layout so reconnecting
+        // clients wait until the host finishes writing and cleans up sockets.
+        #[cfg(unix)]
+        {
+            self.client_listener = None;
+        }
 
         // Send ServerShutdown to all remaining clients.
         if !self.clients.is_empty() {
@@ -358,6 +368,17 @@ impl HeadlessServer {
             .collect::<Vec<_>>();
         crate::server::clipboard_image::remove_files(staged_files);
 
+        // Flush core layout and release the control socket before removing the
+        // client socket, so a restarted host sees the flushed doc.
+        if let Some(mut core_rt) = self.core_runtime.take() {
+            core_rt.flush_layout_on_shutdown(&self.app).await;
+            core_rt.bridge_events_abort.abort();
+            core_rt.label_sync_abort.abort();
+            core_rt.layout_save_abort.abort();
+            core_rt.machines_abort.abort();
+            drop(core_rt);
+        }
+
         // Remove socket files.
         self.cleanup_sockets()?;
 
@@ -366,15 +387,15 @@ impl HeadlessServer {
 
     /// Removes socket files created by the server.
     pub(super) fn cleanup_sockets(&self) -> io::Result<()> {
-        if let Err(err) =
-            remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity)
-        {
-            if err.kind() != io::ErrorKind::NotFound {
-                warn!(
-                    path = %self.client_socket_path.display(),
-                    err = %err,
-                    "failed to remove client socket on shutdown"
-                );
+        if let Some(identity) = &self.client_socket_identity {
+            if let Err(err) = remove_socket_file_if_owned(&self.client_socket_path, identity) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warn!(
+                        path = %self.client_socket_path.display(),
+                        err = %err,
+                        "failed to remove client socket on shutdown"
+                    );
+                }
             }
         }
         Ok(())

@@ -39,6 +39,8 @@ struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
+    core_reattach_addresses: Option<&'a std::collections::BTreeMap<u32, String>>,
+    core_fallback_machines: Option<&'a std::collections::BTreeMap<u32, String>>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -61,6 +63,40 @@ type RestoredTab = (
     HashMap<PaneId, u32>,
 );
 type RestoreFailures<T> = (T, usize);
+
+// 与既有恢复流程参数列表保持一致，便于透传 herdr-core 重连与跨机器回退映射。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_with_herdr_core(
+    snapshot: &SessionSnapshot,
+    rows: u16,
+    cols: u16,
+    scrollback_limit_bytes: usize,
+    default_shell: &str,
+    shell_mode: crate::config::ShellModeConfig,
+    core_reattach_addresses: &std::collections::BTreeMap<u32, String>,
+    core_fallback_machines: Option<&std::collections::BTreeMap<u32, String>>,
+    events: mpsc::Sender<AppEvent>,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<RenderSignal>,
+) -> RestoredSession {
+    let mut imported_panes = HashMap::new();
+    restore_with_imports_and_failures(
+        snapshot,
+        None,
+        rows,
+        cols,
+        scrollback_limit_bytes,
+        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
+        false,
+        Some(core_reattach_addresses),
+        core_fallback_machines,
+        &mut imported_panes,
+        events,
+        render_notify,
+        render_dirty,
+    )
+    .0
+}
 
 /// Restore workspaces from a snapshot. Each pane gets a fresh shell in its saved cwd.
 pub fn restore(
@@ -209,6 +245,8 @@ fn restore_with_imports_strict(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        None,
+        None,
         imported_panes,
         events,
         render_notify,
@@ -249,6 +287,8 @@ fn restore_with_imports(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        None,
+        None,
         imported_panes,
         events,
         render_notify,
@@ -257,6 +297,8 @@ fn restore_with_imports(
     .0
 }
 
+// 内部统一恢复入口，携带历史快照、handoff 导入与 herdr-core 重连上下文。
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports_and_failures(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -265,6 +307,8 @@ fn restore_with_imports_and_failures(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    core_reattach_addresses: Option<&std::collections::BTreeMap<u32, String>>,
+    core_fallback_machines: Option<&std::collections::BTreeMap<u32, String>>,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -288,6 +332,8 @@ fn restore_with_imports_and_failures(
             scrollback_limit_bytes,
             shell_config,
             resume_agents_on_restore,
+            core_reattach_addresses,
+            core_fallback_machines,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -524,7 +570,12 @@ fn restore_tab(
 
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
-        if !has_import && !cwd.is_dir() {
+        let has_core_reattach = old_id.is_some_and(|old_id| {
+            runtime_context
+                .core_reattach_addresses
+                .is_some_and(|map| map.contains_key(old_id))
+        });
+        if !has_import && !has_core_reattach && !cwd.is_dir() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -592,7 +643,7 @@ fn restore_tab(
         let handoff_program_status = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.program_status.clone());
-        let pending_native_agent_restore = if was_imported {
+        let pending_native_agent_restore = if was_imported || has_core_reattach {
             None
         } else {
             startup.restore_plan.clone()
@@ -639,7 +690,73 @@ fn restore_tab(
             continue;
         }
 
-        let runtime_result = {
+        let reattached_core = old_pane_id
+            .and_then(|old_id| {
+                runtime_context
+                    .core_reattach_addresses
+                    .and_then(|map| map.get(&old_id))
+            })
+            .zip(crate::terminal::active_herdr_core_backend())
+            .and_then(|(address, backend)| {
+                let res = tokio::task::block_in_place(|| {
+                    backend.rt.block_on(TerminalRuntime::attach_herdr_core(
+                        *id,
+                        backend.client,
+                        address,
+                        rows,
+                        cols,
+                        runtime_context.scrollback_limit_bytes,
+                        crate::terminal_theme::TerminalTheme::default(),
+                        None,
+                        runtime_context.events.clone(),
+                        runtime_context.render_notify.clone(),
+                        runtime_context.render_dirty.clone(),
+                        crate::pane::AgentDetection::Enabled,
+                    ))
+                });
+                match res {
+                    Ok(runtime) => Some(runtime),
+                    Err(err) => {
+                        tracing::warn!(
+                            pane = id.raw(),
+                            address = %address,
+                            error = %err,
+                            "恢复时重连 herdr-core 终端失败，回退为新建终端"
+                        );
+                        None
+                    }
+                }
+            });
+
+        let fallback_machine = old_pane_id.and_then(|old_id| {
+            runtime_context
+                .core_reattach_addresses
+                .and_then(|map| map.get(&old_id))
+                .and_then(|addr| addr.split_once('/').map(|(m, _)| m))
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    runtime_context
+                        .core_fallback_machines
+                        .and_then(|map| map.get(&old_id))
+                        .cloned()
+                })
+        });
+        let reattached_core_ok = reattached_core.is_some();
+        let runtime_result = if let Some(runtime) = reattached_core {
+            Ok(runtime)
+        } else {
+            if !was_imported && fallback_machine.is_none() && !cwd.is_dir() {
+                let terminal = unavailable_restored_terminal(
+                    saved_pane,
+                    cwd,
+                    "Saved directory is unavailable. Restore the directory and restart this session."
+                        .into(),
+                );
+                panes.insert(*id, PaneState::new(terminal.id.clone()));
+                terminals.push(terminal);
+                continue;
+            }
             #[cfg(unix)]
             if let Some(imported) = imported_runtime {
                 TerminalRuntime::from_handoff_fd(
@@ -655,40 +772,44 @@ fn restore_tab(
                     runtime_context.render_dirty.clone(),
                 )
             } else {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
+                crate::terminal::with_target_machine(fallback_machine.clone(), || {
+                    TerminalRuntime::spawn_with_initial_history(
+                        *id,
+                        rows,
+                        cols,
+                        cwd.clone(),
+                        runtime_context.scrollback_limit_bytes,
+                        crate::terminal_theme::TerminalTheme::default(),
+                        None,
+                        runtime_context.shell_config,
+                        &launch_env,
+                        startup.initial_history_ansi,
+                        runtime_context.events.clone(),
+                        runtime_context.render_notify.clone(),
+                        runtime_context.render_dirty.clone(),
+                    )
+                })
             }
 
             #[cfg(not(unix))]
             {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
+                crate::terminal::with_target_machine(fallback_machine.clone(), || {
+                    TerminalRuntime::spawn_with_initial_history(
+                        *id,
+                        rows,
+                        cols,
+                        cwd.clone(),
+                        runtime_context.scrollback_limit_bytes,
+                        crate::terminal_theme::TerminalTheme::default(),
+                        None,
+                        runtime_context.shell_config,
+                        &launch_env,
+                        startup.initial_history_ansi,
+                        runtime_context.events.clone(),
+                        runtime_context.render_notify.clone(),
+                        runtime_context.render_dirty.clone(),
+                    )
+                })
             }
         };
 
@@ -696,7 +817,8 @@ fn restore_tab(
             Ok(runtime) => {
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
-                if was_imported {
+                let preserve_metadata = was_imported || reattached_core_ok;
+                if preserve_metadata {
                     if let Some(argv) = saved_launch_argv {
                         terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
                     }
@@ -711,11 +833,13 @@ fn restore_tab(
                     terminal.restore_reported_resume(resume);
                 }
                 match (saved_agent_name, saved_managed_agent) {
-                    (Some(agent_name), Some(agent)) if was_imported => {
+                    (Some(agent_name), Some(agent)) if preserve_metadata => {
                         terminal.restore_managed_agent(agent_name, agent)
                     }
                     (Some(_), Some(_)) => {}
-                    (Some(agent_name), None) if was_imported => terminal.set_agent_name(agent_name),
+                    (Some(agent_name), None) if preserve_metadata => {
+                        terminal.set_agent_name(agent_name)
+                    }
                     (Some(_), None) => {}
                     (None, _) => {}
                 }
@@ -738,7 +862,14 @@ fn restore_tab(
                 if let Some(program_status) = handoff_program_status {
                     terminal.restore_handoff_program_status(program_status);
                 }
-                runtime.sync_detection_authority(&terminal);
+                // herdr-core 重连时 TerminalState 尚未收到事件流中的 program_status，
+                // 不应将 from_herdr_core_stream 根据 term.reported 初始化的 Program 权威重置回 Process。
+                if !(reattached_core_ok
+                    && runtime.has_program_detection_authority()
+                    && !terminal.program_status_active())
+                {
+                    runtime.sync_detection_authority(&terminal);
+                }
                 panes.insert(*id, PaneState::new(terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);

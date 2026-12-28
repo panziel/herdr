@@ -120,6 +120,13 @@ impl ClientShellState {
         self.clear_machine_diagnostic(endpoint_id);
         if endpoint_id == &self.active_endpoint_id {
             self.pending_workspace_highlight = None;
+            if self
+                .core_state
+                .as_ref()
+                .is_some_and(|(ep, _, _)| ep == endpoint_id)
+            {
+                self.core_state = None;
+            }
         }
         self.retire_endpoint_notifications(endpoint_id);
         if let Some(endpoint) = self
@@ -173,6 +180,13 @@ impl ClientShellState {
             self.pending_integration_installs = 0;
             self.pane_scroll_in_flight.clear();
             self.pane_scroll_queued.clear();
+            if self
+                .core_state
+                .as_ref()
+                .is_some_and(|(ep, _, _)| ep == endpoint_id)
+            {
+                self.core_state = None;
+            }
         }
     }
 

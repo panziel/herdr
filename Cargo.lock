@@ -789,6 +789,7 @@ dependencies = [
  "ctrlc",
  "futures-util",
  "ghostty-vt",
+ "herdr-core-client",
  "interprocess",
  "jsonc-parser",
  "libc",
@@ -815,6 +816,18 @@ dependencies = [
  "windows-sys",
  "wmi",
  "zbus",
+]
+
+[[package]]
+name = "herdr-core-client"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
