@@ -482,32 +482,87 @@ pub(crate) fn command_listing() -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ControlDispatchOutcome {
+    pub(crate) mutated: bool,
+    pub(crate) focus_clients: bool,
+    pub(crate) reconcile_locations: bool,
+}
+
+fn control_do_outcome(app: &App, name: &str, args: &Value) -> ControlDispatchOutcome {
+    let (focus_clients, reconcile_locations) = match name {
+        "space.new" => (arg_bool(args, "focus", true), true),
+        "tab.new" => {
+            let focus = arg_bool(args, "focus", true);
+            let targets_active_space = arg_str(args, "space")
+                .is_none_or(|space| app.parse_workspace_id(space) == app.state.active);
+            (focus && targets_active_space, true)
+        }
+        "space.close" | "tab.close" | "pane.close" | "terminal.park" | "pane.split" => {
+            (false, true)
+        }
+        "space.select" | "tab.select" | "pane.focus" | "pane.zoom" => (true, false),
+        "pane.swap" => (arg_str(args, "direction").is_some(), true),
+        "terminal.open" => match arg_str(args, "place").unwrap_or("tab") {
+            "tab" => {
+                let focus = arg_bool(args, "focus", true);
+                let targets_active_space = arg_str(args, "space")
+                    .is_none_or(|space| app.parse_workspace_id(space) == app.state.active);
+                (focus && targets_active_space, true)
+            }
+            "right" | "down" => (false, true),
+            "float" => (true, true),
+            _ => (false, false),
+        },
+        "terminal.keep" | "terminal.peek" => (true, true),
+        _ => (false, false),
+    };
+    ControlDispatchOutcome {
+        mutated: true,
+        focus_clients,
+        reconcile_locations,
+    }
+}
+
+pub(crate) fn dispatch_control_request_with_outcome(
+    app: &mut App,
+    bridge: &mut CoreBridge,
+    cmd: &Value,
+) -> (Value, ControlDispatchOutcome) {
+    if cmd.get("commands").and_then(Value::as_bool) == Some(true) {
+        return (command_listing(), ControlDispatchOutcome::default());
+    }
+    if cmd.get("ls").and_then(Value::as_bool) == Some(true) {
+        return (build_ls(app, bridge), ControlDispatchOutcome::default());
+    }
+    if cmd.get("status").and_then(Value::as_bool) == Some(true) {
+        return (build_status(app, bridge), ControlDispatchOutcome::default());
+    }
+    if let Some(name) = cmd.get("do").and_then(Value::as_str) {
+        let args = cmd.get("args").unwrap_or(&Value::Null);
+        let outcome = control_do_outcome(app, name, args);
+        return match dispatch_do(app, bridge, name, args) {
+            Ok(result) => {
+                app.state.mark_session_dirty();
+                register_bridge_panes(app, bridge);
+                (result, outcome)
+            }
+            Err(error) => (json!({ "error": error }), ControlDispatchOutcome::default()),
+        };
+    }
+    (
+        json!({ "error": "未知控制请求，支持 ls / status / commands / do" }),
+        ControlDispatchOutcome::default(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn dispatch_control_request(
     app: &mut App,
     bridge: &mut CoreBridge,
     cmd: &Value,
 ) -> Value {
-    if cmd.get("commands").and_then(Value::as_bool) == Some(true) {
-        return command_listing();
-    }
-    if cmd.get("ls").and_then(Value::as_bool) == Some(true) {
-        return build_ls(app, bridge);
-    }
-    if cmd.get("status").and_then(Value::as_bool) == Some(true) {
-        return build_status(app, bridge);
-    }
-    if let Some(name) = cmd.get("do").and_then(Value::as_str) {
-        let args = cmd.get("args").unwrap_or(&Value::Null);
-        return match dispatch_do(app, bridge, name, args) {
-            Ok(result) => {
-                app.state.mark_session_dirty();
-                register_bridge_panes(app, bridge);
-                result
-            }
-            Err(error) => json!({ "error": error }),
-        };
-    }
-    json!({ "error": "未知控制请求，支持 ls / status / commands / do" })
+    dispatch_control_request_with_outcome(app, bridge, cmd).0
 }
 
 fn build_ls(app: &App, bridge: &CoreBridge) -> Value {
@@ -707,14 +762,22 @@ fn resolve_cwd(app: &App, ws_idx: usize, args: &Value) -> PathBuf {
 }
 
 fn focus_pane_in_app(app: &mut App, ws_idx: usize, tab_idx: usize, pane_id: PaneId) {
-    app.state.switch_workspace(ws_idx);
-    if let Some(ws) = app.state.workspaces.get_mut(ws_idx) {
-        ws.switch_tab(tab_idx);
-        if let Some(tab) = ws.tabs.get_mut(tab_idx) {
+    let previous_focus = app.state.current_pane_focus_target();
+    if app.state.switch_workspace_tab(ws_idx, tab_idx) {
+        if let Some(tab) = app
+            .state
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|ws| ws.tabs.get_mut(tab_idx))
+        {
             tab.focus_pane(pane_id);
         }
+        let current_focus = app.state.current_pane_focus_target();
+        if previous_focus != current_focus {
+            app.state.previous_pane_focus = previous_focus;
+        }
+        app.state.mode = Mode::Terminal;
     }
-    app.state.mode = Mode::Terminal;
 }
 
 // 参数与 TerminalRuntime::attach_herdr_core 一一对应，便于异步 task 脱离 App 执行网络 attach。
@@ -1217,8 +1280,7 @@ fn dispatch_do(
             } else {
                 return Err("请提供 id 或 index".into());
             };
-            app.state.switch_workspace(ws_idx);
-            app.state.workspaces[ws_idx].switch_tab(tab_idx);
+            app.state.switch_workspace_tab(ws_idx, tab_idx);
             Ok(json!({ "ok": true, "tab": app.public_tab_id(ws_idx, tab_idx) }))
         }
         "pane.split" => {
@@ -2141,6 +2203,131 @@ mod tests {
         assert_eq!(
             core_client_socket_path_for_control(Path::new("/tmp/custom-tui")),
             PathBuf::from("/tmp/custom-tui-client.sock")
+        );
+    }
+
+    #[test]
+    fn focus_pane_in_app_switches_tab_without_marking_previous_tab_seen() {
+        let (_api_tx, api_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut ws = crate::workspace::Workspace::test_new("main");
+        ws.test_add_tab(Some("second"));
+        ws.switch_tab(0);
+        let tab0_pane = ws.tabs[0].root_pane;
+        let tab1_pane = ws.tabs[1].root_pane;
+        ws.tabs[0].panes.get_mut(&tab0_pane).unwrap().seen = false;
+        ws.tabs[1].panes.get_mut(&tab1_pane).unwrap().seen = false;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        focus_pane_in_app(&mut app, 0, 1, tab1_pane);
+
+        let ws = &app.state.workspaces[0];
+        assert_eq!(ws.active_tab_index(), 1);
+        assert_eq!(ws.tabs[1].focused_pane(), tab1_pane);
+        assert!(ws.tabs[1].panes[&tab1_pane].seen);
+        assert!(
+            !ws.tabs[0].panes[&tab0_pane].seen,
+            "跨标签页聚焦不应先把旧 active_tab 标为已读"
+        );
+    }
+
+    #[test]
+    fn control_do_outcome_distinguishes_focus_and_non_focus_commands() {
+        let (_api_tx, api_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let ws1 = crate::workspace::Workspace::test_new("one");
+        let ws2 = crate::workspace::Workspace::test_new("two");
+        let ws2_id = ws2.id.clone();
+        app.state.workspaces = vec![ws1, ws2];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+
+        assert_eq!(
+            control_do_outcome(&app, "space.select", &json!({})),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: true,
+                reconcile_locations: false,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "tab.select", &json!({})),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: true,
+                reconcile_locations: false,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "pane.focus", &json!({})),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: true,
+                reconcile_locations: false,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "space.new", &json!({ "focus": false })),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: false,
+                reconcile_locations: true,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "tab.new", &json!({ "space": ws2_id, "focus": true })),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: false,
+                reconcile_locations: true,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "space.close", &json!({})),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: false,
+                reconcile_locations: true,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "pane.swap", &json!({ "target": "w1:p2" })),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: false,
+                reconcile_locations: true,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "pane.swap", &json!({ "direction": "right" })),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: true,
+                reconcile_locations: true,
+            }
+        );
+        assert_eq!(
+            control_do_outcome(&app, "pane.rename", &json!({ "name": "x" })),
+            ControlDispatchOutcome {
+                mutated: true,
+                focus_clients: false,
+                reconcile_locations: false,
+            }
         );
     }
 }

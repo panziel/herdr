@@ -851,14 +851,30 @@ impl HeadlessServer {
                 }
                 LoopEvent::CoreBridge(ev) => {
                     if let Some(mut core_rt) = self.core_runtime.take() {
+                        let is_doc_change = matches!(
+                            ev.as_ref(),
+                            crate::core_bridge::CoreBridgeEvent::DocChanged(_)
+                        );
                         let refresh_where = matches!(
                             ev.as_ref(),
                             crate::core_bridge::CoreBridgeEvent::TerminalCreated(_)
                                 | crate::core_bridge::CoreBridgeEvent::Resynced { .. }
                                 | crate::core_bridge::CoreBridgeEvent::TerminalRestarted(_)
                         );
+                        let focus_before = is_doc_change.then(|| self.shell_focus_targets());
+                        let focused_tabs_before = is_doc_change.then(|| self.focused_shell_tabs());
                         if core_rt.handle_bridge_event(&mut self.app, *ev).await {
                             core_rt.mark_core_state_dirty();
+                            if let (Some(focus_before), Some(focused_tabs_before)) =
+                                (focus_before, focused_tabs_before)
+                            {
+                                self.sync_shell_clients_after_core_change(
+                                    false,
+                                    true,
+                                    focus_before,
+                                    &focused_tabs_before,
+                                );
+                            }
                             needs_render = true;
                             needs_full_render = true;
                         }
@@ -870,7 +886,15 @@ impl HeadlessServer {
                 }
                 LoopEvent::LayoutSave(ev) => {
                     if let Some(mut core_rt) = self.core_runtime.take() {
+                        let focus_before = self.shell_focus_targets();
+                        let focused_tabs_before = self.focused_shell_tabs();
                         if core_rt.handle_layout_save_event(&mut self.app, *ev).await {
+                            self.sync_shell_clients_after_core_change(
+                                false,
+                                true,
+                                focus_before,
+                                &focused_tabs_before,
+                            );
                             needs_render = true;
                             needs_full_render = true;
                         }
@@ -878,7 +902,6 @@ impl HeadlessServer {
                     }
                 }
                 LoopEvent::TuiControl(req) => {
-                    let is_mutation = req.cmd.get("do").is_some();
                     if let Some(mut core_rt) = self.core_runtime.take() {
                         let maybe_async_attach =
                             match req.cmd.get("do").and_then(serde_json::Value::as_str) {
@@ -908,12 +931,20 @@ impl HeadlessServer {
                                 _ => None,
                             };
                         if let Some((addr, place)) = maybe_async_attach {
+                            let focus_before = self.shell_focus_targets();
+                            let focused_tabs_before = self.focused_shell_tabs();
                             if let Some(reused) = crate::tui_control::focus_existing_terminal_pane(
                                 &mut self.app,
                                 &core_rt.bridge,
                                 &addr,
                             ) {
                                 let _ = req.reply.send(reused);
+                                self.sync_shell_clients_after_core_change(
+                                    true,
+                                    false,
+                                    focus_before,
+                                    &focused_tabs_before,
+                                );
                                 core_rt.where_sync_dirty = true;
                                 core_rt.mark_core_state_dirty();
                                 core_rt.schedule_layout_save();
@@ -966,13 +997,22 @@ impl HeadlessServer {
                                 });
                             }
                         } else {
-                            let resp = crate::tui_control::dispatch_control_request(
-                                &mut self.app,
-                                &mut core_rt.bridge,
-                                &req.cmd,
-                            );
+                            let focus_before = self.shell_focus_targets();
+                            let focused_tabs_before = self.focused_shell_tabs();
+                            let (resp, outcome) =
+                                crate::tui_control::dispatch_control_request_with_outcome(
+                                    &mut self.app,
+                                    &mut core_rt.bridge,
+                                    &req.cmd,
+                                );
                             let _ = req.reply.send(resp);
-                            if is_mutation {
+                            if outcome.mutated {
+                                self.sync_shell_clients_after_core_change(
+                                    outcome.focus_clients,
+                                    outcome.reconcile_locations,
+                                    focus_before,
+                                    &focused_tabs_before,
+                                );
                                 core_rt.where_sync_dirty = true;
                                 core_rt.mark_core_state_dirty();
                                 core_rt.schedule_layout_save();
@@ -1520,6 +1560,8 @@ impl HeadlessServer {
         let mut changed = false;
         match action {
             EndpointCoreAction::PeekTerminal { address } => {
+                let focus_before = self.shell_focus_targets();
+                let focused_tabs_before = self.focused_shell_tabs();
                 if crate::tui_control::focus_existing_terminal_pane(
                     &mut self.app,
                     &core_rt.bridge,
@@ -1527,6 +1569,12 @@ impl HeadlessServer {
                 )
                 .is_some()
                 {
+                    self.sync_shell_clients_after_core_change(
+                        true,
+                        false,
+                        focus_before,
+                        &focused_tabs_before,
+                    );
                     core_rt.where_sync_dirty = true;
                     core_rt.mark_core_state_dirty();
                     core_rt.schedule_layout_save();
@@ -1578,6 +1626,8 @@ impl HeadlessServer {
                 }
             }
             EndpointCoreAction::KeepTerminal { address, place } => {
+                let focus_before = self.shell_focus_targets();
+                let focused_tabs_before = self.focused_shell_tabs();
                 if crate::tui_control::focus_existing_terminal_pane(
                     &mut self.app,
                     &core_rt.bridge,
@@ -1585,6 +1635,12 @@ impl HeadlessServer {
                 )
                 .is_some()
                 {
+                    self.sync_shell_clients_after_core_change(
+                        true,
+                        false,
+                        focus_before,
+                        &focused_tabs_before,
+                    );
                     core_rt.where_sync_dirty = true;
                     core_rt.mark_core_state_dirty();
                     core_rt.schedule_layout_save();
@@ -1636,18 +1692,26 @@ impl HeadlessServer {
                 }
             }
             EndpointCoreAction::OpenOnMachine { machine } => {
+                let focus_before = self.shell_focus_targets();
+                let focused_tabs_before = self.focused_shell_tabs();
                 let cmd = serde_json::json!({
                     "do": "space.new",
                     "args": { "name": machine, "machine": machine },
                 });
-                let resp = crate::tui_control::dispatch_control_request(
+                let (resp, outcome) = crate::tui_control::dispatch_control_request_with_outcome(
                     &mut self.app,
                     &mut core_rt.bridge,
                     &cmd,
                 );
                 if resp.get("error").is_some() {
                     warn!(response = %resp, "在远程机器新建空间失败");
-                } else {
+                } else if outcome.mutated {
+                    self.sync_shell_clients_after_core_change(
+                        outcome.focus_clients,
+                        outcome.reconcile_locations,
+                        focus_before,
+                        &focused_tabs_before,
+                    );
                     core_rt.where_sync_dirty = true;
                     core_rt.mark_core_state_dirty();
                     core_rt.schedule_layout_save();
@@ -2800,6 +2864,8 @@ impl HeadlessServer {
                     }
                     return false;
                 };
+                let focus_before = self.shell_focus_targets();
+                let focused_tabs_before = self.focused_shell_tabs();
                 let (resp, changed) = match result {
                     Ok((terminal, runtime)) => match crate::tui_control::mount_attached_terminal(
                         &mut self.app,
@@ -2810,6 +2876,12 @@ impl HeadlessServer {
                         &place,
                     ) {
                         Ok(val) => {
+                            self.sync_shell_clients_after_core_change(
+                                true,
+                                true,
+                                focus_before,
+                                &focused_tabs_before,
+                            );
                             core_rt.where_sync_dirty = true;
                             core_rt.mark_core_state_dirty();
                             core_rt.schedule_layout_save();

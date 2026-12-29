@@ -107,6 +107,69 @@ impl IsolatedEnv {
         self.spawn_tui_in_pty_with_doc("custom-tui-doc")
     }
 
+    fn spawn_tui_in_pty_with_doc_and_capture(
+        &self,
+        layout_doc: &str,
+    ) -> (SpawnedTui, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
+        cmd.args([
+            "--hc-session",
+            &self.session,
+            "--control-socket",
+            &self.sock.to_string_lossy(),
+            "--layout-doc",
+            layout_doc,
+        ]);
+        cmd.cwd(self.root.join("w"));
+        cmd.env_remove("HC_SOCKET");
+        cmd.env_remove("HERDR_ENV");
+        cmd.env_remove("HERDR_SOCKET_PATH");
+        cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+        cmd.env_remove("HERDR_SESSION");
+        cmd.env_remove("HERDR_LEGACY_DAEMON");
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let output_bytes = Arc::new(AtomicUsize::new(0));
+        let output_bytes_reader = output_bytes.clone();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_reader = captured.clone();
+        // 持续排空 PTY 输出并留存字节流，供视图切换断言检查。
+        let drain = std::thread::spawn(move || {
+            let _master = pair.master;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                output_bytes_reader.fetch_add(n, Ordering::Relaxed);
+                let mut guard = captured_reader.lock().unwrap();
+                guard.extend_from_slice(&buf[..n]);
+            }
+        });
+        (
+            SpawnedTui {
+                child,
+                writer,
+                drain,
+                output_bytes,
+            },
+            captured,
+        )
+    }
+
     fn spawn_tui_in_pty_with_doc(&self, layout_doc: &str) -> SpawnedTui {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -802,6 +865,252 @@ fn live_core_tui_shared_herdr_app_doc_sync_smoke() {
         output_bytes: bytes2,
     } = env.spawn_tui_in_pty_with_doc("herdr-app");
     wait_for_ls_addresses(&env, &expected_remaining, Duration::from_secs(15));
+    send_detach(writer2.as_mut(), bytes2.as_ref());
+    let status2 =
+        wait_for_exit(child2.as_mut(), Duration::from_secs(10)).expect("窗口 2 应在 detach 后退出");
+    assert!(status2.success());
+    drop(writer2);
+    let _ = drain2.join();
+    wait_for_path_removed(&env.sock, Duration::from_secs(5));
+    wait_for_path_removed(&env.client_sock(), Duration::from_secs(5));
+}
+
+fn do_cmd(env: &IsolatedEnv, cmd: &str, args_json: &str) -> Value {
+    let out = env
+        .herdr_cmd()
+        .args([
+            "do",
+            cmd,
+            "--control-socket",
+            &env.sock.to_string_lossy(),
+            args_json,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "herdr do {cmd} {args_json} 失败: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["ok"], true, "herdr do {cmd} 返回非 ok: {parsed}");
+    parsed
+}
+
+fn wait_for_pty_contains(
+    captured: &Arc<std::sync::Mutex<Vec<u8>>>,
+    needle: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if String::from_utf8_lossy(&captured.lock().unwrap()).contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 PTY 输出包含 {needle:?} 超时"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn pane_id_by_terminal(ls: &Value) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for space in ls["spaces"].as_array().into_iter().flatten() {
+        for tab in space["tabs"].as_array().into_iter().flatten() {
+            for pane in tab["panes"].as_array().into_iter().flatten() {
+                if let (Some(addr), Some(pid)) =
+                    (pane["terminal"].as_str(), pane["pane_id"].as_str())
+                {
+                    map.insert(addr.to_owned(), pid.to_owned());
+                }
+            }
+        }
+    }
+    map
+}
+
+#[test]
+fn live_core_tui_control_focus_sync_and_pane_id_persist() {
+    let Some(env) = IsolatedEnv::new() else {
+        return;
+    };
+    let doc_name = "focus-persist-doc";
+    let (
+        SpawnedTui {
+            child: mut child1,
+            writer: mut writer1,
+            drain: drain1,
+            output_bytes: bytes1,
+        },
+        captured1,
+    ) = env.spawn_tui_in_pty_with_doc_and_capture(doc_name);
+    let ls1 = env.wait_for_ls(Duration::from_secs(15));
+    let w1_id = ls1["spaces"][0]["id"].as_str().unwrap().to_owned();
+    let w1_t1_id = ls1["spaces"][0]["tabs"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for_pty_rendered(&bytes1, Duration::from_secs(10));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let trigger_w2 = env.root.join("w2.msg");
+    let trigger_w3 = env.root.join("w3.msg");
+    let trigger_t2 = env.root.join("t2.msg");
+    let wait_script = |path: &Path| {
+        format!(
+            "while [ ! -f '{0}' ]; do sleep 0.05; done; cat '{0}'; rm -f '{0}'; while [ ! -f '{0}' ]; do sleep 0.05; done; cat '{0}'; sleep 30",
+            path.display()
+        )
+    };
+
+    // 1. space.new (focus=true) 应切换客户端主视图，目标终端输出可见。
+    let w2 = do_cmd(
+        &env,
+        "space.new",
+        &serde_json::json!({
+            "focus": true,
+            "argv": ["sh", "-c", wait_script(&trigger_w2)]
+        })
+        .to_string(),
+    );
+    let w2_p1 = w2["pane"].as_str().unwrap().to_owned();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&trigger_w2, "TOKEN_W2_FG\n").unwrap();
+    wait_for_pty_contains(&captured1, "TOKEN_W2_FG", Duration::from_secs(8));
+
+    // 2. space.new (focus=false) 不应抢占客户端主视图。
+    let w3 = do_cmd(
+        &env,
+        "space.new",
+        &serde_json::json!({
+            "focus": false,
+            "argv": ["sh", "-c", wait_script(&trigger_w3)]
+        })
+        .to_string(),
+    );
+    let w3_id = w3["space"].as_str().unwrap().to_owned();
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(&trigger_w3, "TOKEN_W3_BG\n").unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !String::from_utf8_lossy(&captured1.lock().unwrap()).contains("TOKEN_W3_BG"),
+        "focus=false 的 space.new 不应把客户端切到 w3"
+    );
+
+    // 3. space.select 应把客户端主视图切到 w3。
+    do_cmd(
+        &env,
+        "space.select",
+        &serde_json::json!({ "id": w3_id }).to_string(),
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    std::fs::write(&trigger_w3, "TOKEN_W3_FG\n").unwrap();
+    wait_for_pty_contains(&captured1, "TOKEN_W3_FG", Duration::from_secs(8));
+
+    // 4. 在 w1 新建 tab2，先停在 tab1，再单独调用 pane.focus 跨空间+跨 tab 切换。
+    let w1_t2 = do_cmd(
+        &env,
+        "tab.new",
+        &serde_json::json!({
+            "space": w1_id,
+            "focus": false,
+            "argv": ["sh", "-c", wait_script(&trigger_t2)]
+        })
+        .to_string(),
+    );
+    let w1_t2_pane = w1_t2["pane"].as_str().unwrap().to_owned();
+    do_cmd(
+        &env,
+        "tab.select",
+        &serde_json::json!({ "id": w1_t1_id }).to_string(),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    do_cmd(
+        &env,
+        "pane.focus",
+        &serde_json::json!({ "pane": w1_t2_pane }).to_string(),
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    std::fs::write(&trigger_t2, "TOKEN_T2_FG\n").unwrap();
+    wait_for_pty_contains(&captured1, "TOKEN_T2_FG", Duration::from_secs(8));
+
+    // 5. 在 w2 制造编号空洞（创建 p2、p3 后关闭 p1、p2），重启验证原终端保持 p3 编号。
+    let w2_p2 = do_cmd(
+        &env,
+        "pane.split",
+        &serde_json::json!({
+            "pane": w2_p1,
+            "direction": "right",
+            "argv": ["sh", "-c", "sleep 60"]
+        })
+        .to_string(),
+    )["pane"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let w2_p3_resp = do_cmd(
+        &env,
+        "pane.split",
+        &serde_json::json!({
+            "pane": w2_p2,
+            "direction": "right",
+            "argv": ["sh", "-c", "sleep 60"]
+        })
+        .to_string(),
+    );
+    let w2_p3_term = w2_p3_resp["terminal"].as_str().unwrap().to_owned();
+    let w2_p3_pane = w2_p3_resp["pane"].as_str().unwrap().to_owned();
+    assert!(
+        w2_p3_pane.ends_with(":p3"),
+        "预期第三个窗格编号为 :p3，实际: {w2_p3_pane}"
+    );
+    do_cmd(
+        &env,
+        "pane.close",
+        &serde_json::json!({ "pane": w2_p1 }).to_string(),
+    );
+    do_cmd(
+        &env,
+        "pane.close",
+        &serde_json::json!({ "pane": w2_p2 }).to_string(),
+    );
+    let ls_before = env.wait_for_ls(Duration::from_secs(5));
+    let before_map = pane_id_by_terminal(&ls_before);
+    assert_eq!(
+        before_map.get(&w2_p3_term).map(String::as_str),
+        Some(w2_p3_pane.as_str())
+    );
+
+    // 确认 w2_p3_term 仍在运行后 detach，等待布局文档和 sidecar 落盘并退出。
+    std::thread::sleep(Duration::from_millis(1200));
+    send_detach(writer1.as_mut(), bytes1.as_ref());
+    let status1 =
+        wait_for_exit(child1.as_mut(), Duration::from_secs(10)).expect("窗口 1 应在 detach 后退出");
+    assert!(status1.success());
+    drop(writer1);
+    let _ = drain1.join();
+    wait_for_path_removed(&env.sock, Duration::from_secs(5));
+    wait_for_path_removed(&env.client_sock(), Duration::from_secs(5));
+
+    // 重启后验证所有存活终端的 pane_id 与重启前一致（含保留空洞后的 :p3）。
+    let SpawnedTui {
+        child: mut child2,
+        writer: mut writer2,
+        drain: drain2,
+        output_bytes: bytes2,
+    } = env.spawn_tui_in_pty_with_doc(doc_name);
+    let expected_addrs: Vec<String> = before_map.keys().cloned().collect();
+    wait_for_ls_addresses(&env, &expected_addrs, Duration::from_secs(15));
+    let ls_after = env.wait_for_ls(Duration::from_secs(5));
+    let after_map = pane_id_by_terminal(&ls_after);
+    assert_eq!(
+        after_map, before_map,
+        "重启重新收编 hc 终端后 pane_id 必须保持不变"
+    );
+
     send_detach(writer2.as_mut(), bytes2.as_ref());
     let status2 =
         wait_for_exit(child2.as_mut(), Duration::from_secs(10)).expect("窗口 2 应在 detach 后退出");

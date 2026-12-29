@@ -259,6 +259,8 @@ pub(crate) struct TuiSpaceMeta {
     pub(crate) active_tab_id: Option<String>,
     pub(crate) worktree_space: Option<WorktreeSpaceMembership>,
     pub(crate) public_tab_numbers: Vec<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) public_pane_numbers: BTreeMap<String, usize>,
     pub(crate) next_public_tab_number: usize,
     pub(crate) next_public_pane_number: usize,
 }
@@ -572,12 +574,29 @@ pub(crate) fn capture_tui_sidecar_meta(
             .get(ws.active_tab)
             .and_then(|tab| index.tab_shared_id(&ws.id, tab.number))
             .map(str::to_owned);
+        let mut public_pane_numbers = BTreeMap::new();
+        for tab in &ws.tabs {
+            for pane_id in tab.panes.keys() {
+                let Some(pane_number) = ws.public_pane_number(*pane_id) else {
+                    continue;
+                };
+                let Some(addr) = tab
+                    .terminal_id(*pane_id)
+                    .and_then(|tid| runtimes.get(tid))
+                    .and_then(|rt| rt.herdr_core_address())
+                else {
+                    continue;
+                };
+                public_pane_numbers.insert(addr.to_owned(), pane_number);
+            }
+        }
         spaces.insert(
             space_id,
             TuiSpaceMeta {
                 active_tab_id,
                 worktree_space: ws.worktree_space.clone(),
                 public_tab_numbers: ws.tabs.iter().map(|t| t.number).collect(),
+                public_pane_numbers,
                 next_public_tab_number: ws.next_public_tab_number,
                 next_public_pane_number: ws.next_public_pane_number,
             },
@@ -906,6 +925,52 @@ pub(crate) struct ReconcileOutcome {
     pub(crate) detached: usize,
 }
 
+fn assign_public_pane_numbers(
+    panes: &HashMap<PaneId, PaneState>,
+    new_pane_addresses: &HashMap<PaneId, String>,
+    saved_numbers: Option<&BTreeMap<String, usize>>,
+    public_pane_numbers: &mut HashMap<PaneId, usize>,
+    used_pane_numbers: &mut HashSet<usize>,
+    next_public_pane_number: &mut usize,
+) {
+    let mut ordered_panes: Vec<PaneId> = panes.keys().copied().collect();
+    ordered_panes.sort_by(|left, right| {
+        let left_addr = new_pane_addresses
+            .get(left)
+            .map(String::as_str)
+            .unwrap_or("");
+        let right_addr = new_pane_addresses
+            .get(right)
+            .map(String::as_str)
+            .unwrap_or("");
+        (left_addr, left.raw()).cmp(&(right_addr, right.raw()))
+    });
+    for pid in ordered_panes {
+        if public_pane_numbers.contains_key(&pid) {
+            continue;
+        }
+        let restored = new_pane_addresses
+            .get(&pid)
+            .and_then(|addr| saved_numbers.and_then(|map| map.get(addr).copied()))
+            .filter(|n| *n > 0 && used_pane_numbers.insert(*n));
+        let number = match restored {
+            Some(n) => {
+                *next_public_pane_number = (*next_public_pane_number).max(n + 1);
+                n
+            }
+            None => {
+                while !used_pane_numbers.insert(*next_public_pane_number) {
+                    *next_public_pane_number += 1;
+                }
+                let n = *next_public_pane_number;
+                *next_public_pane_number += 1;
+                n
+            }
+        };
+        public_pane_numbers.insert(pid, number);
+    }
+}
+
 /// 将远端 `HerdrAppDoc`（以及可选的启动 `TuiSidecarMeta`）增量对账到运行中的 `App`。
 /// - 已挂载的终端直接复用原 `TerminalRuntime`，不中断流也不丢滚动历史；
 /// - 远端新增的终端异步 `terminal.attach`；
@@ -1091,6 +1156,7 @@ pub(crate) async fn reconcile_herdr_app_doc(
             .as_ref()
             .map(|m| m.public_pane_numbers.clone())
             .unwrap_or_default();
+        let mut used_pane_numbers: HashSet<usize> = public_pane_numbers.values().copied().collect();
         let mut next_public_pane_number = prev_meta
             .as_ref()
             .map(|m| m.next_public_pane_number)
@@ -1235,13 +1301,14 @@ pub(crate) async fn reconcile_herdr_app_doc(
                 });
             next_public_tab_number = next_public_tab_number.max(tab_number + 1);
 
-            for pid in panes.keys() {
-                public_pane_numbers.entry(*pid).or_insert_with(|| {
-                    let n = next_public_pane_number;
-                    next_public_pane_number += 1;
-                    n
-                });
-            }
+            assign_public_pane_numbers(
+                &panes,
+                &new_pane_addresses,
+                space_sidecar.map(|s| &s.public_pane_numbers),
+                &mut public_pane_numbers,
+                &mut used_pane_numbers,
+                &mut next_public_pane_number,
+            );
 
             new_tab_to_shared_id.insert((ws_id.clone(), tab_number), tab_id.clone());
             tabs.push(Tab {
@@ -1835,5 +1902,72 @@ mod tests {
         let doc2 = build_app_root_for_tab("t1", &tab, &runtimes, &mut idx);
         assert_eq!(doc1, doc2);
         assert_eq!(doc1.id, "t1");
+    }
+
+    #[test]
+    fn sidecar_space_meta_public_pane_numbers_backward_compatible_and_round_trips() {
+        let legacy_json = json!({
+            "active_tab_id": "t1",
+            "public_tab_numbers": [1],
+            "next_public_tab_number": 2,
+            "next_public_pane_number": 47
+        });
+        let legacy: TuiSpaceMeta = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.public_pane_numbers.is_empty());
+        let reencoded = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            reencoded.get("public_pane_numbers").is_none(),
+            "空 public_pane_numbers 应省略序列化字段"
+        );
+
+        let meta = TuiSpaceMeta {
+            public_pane_numbers: BTreeMap::from([("t76".into(), 46), ("t9".into(), 52)]),
+            next_public_pane_number: 53,
+            ..legacy
+        };
+        let decoded: TuiSpaceMeta =
+            serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+        assert_eq!(decoded, meta);
+    }
+
+    #[test]
+    fn assign_public_pane_numbers_restores_saved_ids_avoids_collisions_and_is_deterministic() {
+        let p_saved = PaneId::alloc();
+        let p_dup = PaneId::alloc();
+        let p_new_a = PaneId::alloc();
+        let p_new_b = PaneId::alloc();
+
+        let panes = HashMap::from([
+            (p_saved, PaneState::new(TerminalId::alloc())),
+            (p_dup, PaneState::new(TerminalId::alloc())),
+            (p_new_a, PaneState::new(TerminalId::alloc())),
+            (p_new_b, PaneState::new(TerminalId::alloc())),
+        ]);
+        let addrs = HashMap::from([
+            (p_saved, "t76".to_owned()),
+            (p_dup, "t77".to_owned()),
+            (p_new_a, "t80".to_owned()),
+            (p_new_b, "t81".to_owned()),
+        ]);
+        // t76 与 t77 异常重复映射为 46，t76 按字典序先恢复 46，t77 必须顺延避撞。
+        let saved = BTreeMap::from([("t76".to_owned(), 46), ("t77".to_owned(), 46)]);
+        let mut public_pane_numbers = HashMap::new();
+        let mut used_pane_numbers = HashSet::new();
+        let mut next_public_pane_number = 53;
+
+        assign_public_pane_numbers(
+            &panes,
+            &addrs,
+            Some(&saved),
+            &mut public_pane_numbers,
+            &mut used_pane_numbers,
+            &mut next_public_pane_number,
+        );
+
+        assert_eq!(public_pane_numbers[&p_saved], 46);
+        assert_eq!(public_pane_numbers[&p_dup], 53);
+        assert_eq!(public_pane_numbers[&p_new_a], 54);
+        assert_eq!(public_pane_numbers[&p_new_b], 55);
+        assert_eq!(next_public_pane_number, 56);
     }
 }

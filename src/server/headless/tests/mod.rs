@@ -8482,3 +8482,119 @@ fn closed_api_channel_does_not_busy_spin_server_loop() {
 
     stopper.join().expect("stopper thread");
 }
+
+#[test]
+fn core_control_sync_moves_shell_client_and_prevents_stale_writeback() {
+    let mut server = test_headless_server();
+    let mut ws1 = crate::workspace::Workspace::test_new("first");
+    ws1.test_add_tab(Some("second-tab"));
+    ws1.switch_tab(0);
+    let tab0_pane = ws1.tabs[0].root_pane;
+    let tab1_pane = ws1.tabs[1].root_pane;
+    ws1.tabs[0].panes.get_mut(&tab0_pane).unwrap().seen = false;
+    let ws2 = crate::workspace::Workspace::test_new("second");
+    let ws1_id = ws1.id.clone();
+    let ws2_id = ws2.id.clone();
+    server.app.state.workspaces = vec![ws1, ws2];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let tab1_id = server.app.public_tab_id(0, 1).expect("tab 1 id");
+    let tab0_id = server.app.public_tab_id(0, 0).expect("tab 0 id");
+
+    let (control_rx, _render_rx) = connect_test_shell(&mut server, 11, 80, 23);
+    let initial = client_shell_snapshot(&control_rx);
+    assert_eq!(
+        initial.focused_workspace_id.as_deref(),
+        Some(ws1_id.as_str())
+    );
+
+    // 模拟控制命令切换空间到 w2
+    let focus_before = server.shell_focus_targets();
+    let focused_tabs_before = server.focused_shell_tabs();
+    server.app.state.switch_workspace(1);
+    server.sync_shell_clients_after_core_change(true, false, focus_before, &focused_tabs_before);
+    assert_eq!(
+        server.clients[&11]
+            .shell_location
+            .as_ref()
+            .and_then(|loc| loc.focused_workspace_id.as_deref()),
+        Some(ws2_id.as_str())
+    );
+    server.render_and_stream();
+    let after_space = client_shell_snapshot(&control_rx);
+    assert_eq!(
+        after_space.focused_workspace_id.as_deref(),
+        Some(ws2_id.as_str())
+    );
+    // 客户端后续交互发起 shell API 请求时，不得把全局焦点回写回 w1。
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    server.handle_client_shell_api_request(
+        11,
+        crate::api::ApiRequestMessage {
+            request: crate::api::schema::Request {
+                id: "client-interaction".into(),
+                method: crate::api::schema::Method::WorkspaceList(
+                    crate::api::schema::EmptyParams::default(),
+                ),
+            },
+            respond_to,
+            response_write_complete: None,
+        },
+    );
+    let _ = response_rx.recv().expect("workspace list response");
+    assert_eq!(server.app.state.active, Some(1));
+
+    // 模拟 tab.select 切到 w1:t2（不先把 w1:t1 误标已读）
+    let focus_before = server.shell_focus_targets();
+    let focused_tabs_before = server.focused_shell_tabs();
+    assert!(server.app.state.switch_workspace_tab(0, 1));
+    server.sync_shell_clients_after_core_change(true, false, focus_before, &focused_tabs_before);
+    assert_eq!(
+        server.shell_tab_id_for_client(11).as_deref(),
+        Some(tab1_id.as_str())
+    );
+    assert!(!server.app.state.workspaces[0].tabs[0].panes[&tab0_pane].seen);
+    server.render_and_stream();
+    let after_tab = client_shell_snapshot(&control_rx);
+    assert_eq!(after_tab.focused_tab_id.as_deref(), Some(tab1_id.as_str()));
+    assert_eq!(
+        after_tab.focused_pane_id.as_deref(),
+        server.app.public_pane_id(0, tab1_pane).as_deref()
+    );
+
+    // 非聚焦新增空间（focus=false）只做 reconcile，不抢占客户端视图焦点。
+    let focus_before = server.shell_focus_targets();
+    let focused_tabs_before = server.focused_shell_tabs();
+    let ws3 = crate::workspace::Workspace::test_new("third");
+    let ws3_id = ws3.id.clone();
+    server.app.state.workspaces.push(ws3);
+    server.app.state.ensure_test_terminals();
+    server.sync_shell_clients_after_core_change(false, true, focus_before, &focused_tabs_before);
+    let location = server.clients[&11].shell_location.as_ref().unwrap();
+    assert_eq!(
+        location.focused_workspace_id.as_deref(),
+        Some(ws1_id.as_str())
+    );
+    assert_eq!(location.focused_tab_id(), Some(tab1_id.as_str()));
+    assert!(location.active_tab_ids.contains_key(&ws3_id));
+
+    // 关闭当前所在空间后 reconcile 回落到存活空间。
+    let focus_before = server.shell_focus_targets();
+    let focused_tabs_before = server.focused_shell_tabs();
+    server.app.state.close_workspaces(vec![0]);
+    server.sync_shell_clients_after_core_change(false, true, focus_before, &focused_tabs_before);
+    assert_eq!(
+        server.clients[&11]
+            .shell_location
+            .as_ref()
+            .and_then(|loc| loc.focused_workspace_id.as_deref()),
+        Some(ws2_id.as_str())
+    );
+    assert_ne!(
+        server.shell_tab_id_for_client(11).as_deref(),
+        Some(tab0_id.as_str())
+    );
+    shutdown_test_runtimes(&mut server);
+}

@@ -487,6 +487,26 @@ impl HeadlessServer {
         self.send_shell_focus_transitions(&lost, &gained);
     }
 
+    pub(super) fn sync_shell_clients_after_core_change(
+        &mut self,
+        focus_clients: bool,
+        reconcile: bool,
+        focus_before: Vec<(u64, Option<ShellFocusTarget>)>,
+        focused_tabs_before: &HashSet<String>,
+    ) -> bool {
+        if focus_clients {
+            self.focus_all_shell_clients_on_default_target();
+            self.reconcile_client_shell_locations();
+            return self.reapply_controlled_shell_tab_geometry(false);
+        }
+        if reconcile {
+            self.reconcile_client_shell_locations();
+            self.finish_shell_location_reconciliation(focus_before, focused_tabs_before);
+            return self.reapply_controlled_shell_tab_geometry(false);
+        }
+        false
+    }
+
     pub(super) fn send_shell_navigation_focus_events(
         &self,
         before: Option<&ShellFocusTarget>,
