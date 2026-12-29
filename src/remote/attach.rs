@@ -51,7 +51,13 @@ const WINDOWS_REMOTE_PATH_MARKER: &str = "herdr-remote-path:1:";
 const WINDOWS_REMOTE_INSTALL_DIR_MARKER: &str = "herdr-remote-install-dir:1:";
 const WINDOWS_REMOTE_INSTALL_RESULT_MARKER: &str = "herdr-remote-install-result:1:";
 const SSH_CONTROL_SOCKET_NAME: &str = "ctl";
-pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
+pub(crate) fn run_remote(
+    remote: RemoteLaunch,
+    core_options: Option<RemoteCoreOptions>,
+) -> io::Result<()> {
+    if let Some(core_options) = core_options {
+        return run_remote_core(remote, core_options);
+    }
     let session_name = crate::session::active_name()
         .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string());
     let local_socket = local_forward_socket_path(&remote.target, &session_name);
@@ -104,6 +110,106 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         &remote.target,
         &session_name,
     )
+}
+
+fn run_remote_core(remote: RemoteLaunch, core_options: RemoteCoreOptions) -> io::Result<()> {
+    let socket_identity = core_socket_identity(&core_options);
+    let local_socket = local_forward_socket_path(&remote.target, &socket_identity);
+    let program = std::env::args()
+        .next()
+        .unwrap_or_else(|| "herdr".to_string());
+    let reattach_command =
+        reattach_core_command(&program, &remote.target, remote.keybindings, &core_options);
+    let manage_ssh_config = crate::config::Config::load()
+        .config
+        .remote
+        .manage_ssh_config;
+    let remote_ssh = RemoteSsh::new(
+        remote.target.clone(),
+        manage_ssh_config,
+        crate::session::DEFAULT_SESSION_NAME.to_string(),
+    );
+    let remote_herdr = prepare_remote_core_herdr(&remote_ssh)?;
+    let remote_command = remote_herdr
+        .executable
+        .core_bridge_command(&core_options, remote_herdr.bridge_idle_timeout);
+    let _bridge = SshStdioBridge::start_command(
+        remote.target.clone(),
+        remote_command,
+        local_socket.clone(),
+        remote_ssh.options(),
+        false,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+
+    run_client_process(
+        &local_socket,
+        &reattach_command,
+        remote.keybindings,
+        &remote.target,
+        &socket_identity,
+    )
+}
+
+fn core_socket_identity(options: &RemoteCoreOptions) -> String {
+    let mut parts = vec!["core".to_string()];
+    if let Some(session) = options.hc_session.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("hc-{session}"));
+    }
+    if let Some(doc) = options.layout_doc.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("doc-{doc}"));
+    }
+    if let Some(sock) = options.control_socket.as_deref() {
+        parts.push(format!("ctl-{}", sock.to_string_lossy()));
+    }
+    parts.join("-")
+}
+
+fn prepare_remote_core_herdr(ssh: &RemoteSsh) -> io::Result<RemoteHerdr> {
+    let platform = detect_remote_platform(ssh)?.into_setup_platform();
+    let default_herdr = RemoteHerdr::for_platform(platform);
+    let candidates = remote_binary_candidates(ssh, &default_herdr)?;
+    let mut probe_list = candidates.clone();
+    if !probe_list
+        .iter()
+        .any(|existing| existing.executable == default_herdr.executable)
+    {
+        probe_list.push(default_herdr.clone());
+    }
+    for mut candidate in probe_list {
+        if remote_binary_supports_core_bridge(ssh, &candidate) {
+            if let Ok(Some(status)) = remote_client_status(ssh, &candidate) {
+                candidate.bridge_idle_timeout = status.remote_bridge_idle_timeout;
+            }
+            return Ok(candidate);
+        }
+    }
+    let target = ssh.destination();
+    if let Some(existing) = candidates.first().or_else(|| {
+        remote_binary_exists(ssh, &default_herdr)
+            .ok()
+            .and_then(|exists| exists.then_some(&default_herdr))
+    }) {
+        return Err(io::Error::other(format!(
+            "remote herdr on {target} ({}) does not support core-host bridge (remote-core-bridge); update remote herdr or run 'herdr --remote {} --legacy'",
+            existing.executable.display(),
+            super::shell_quote(&target),
+        )));
+    }
+    Err(io::Error::other(format!(
+        "herdr is not installed on {target}; install updated herdr on the remote host or run 'herdr --remote {} --legacy'",
+        super::shell_quote(&target),
+    )))
+}
+
+fn remote_binary_supports_core_bridge(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> bool {
+    let command = remote_herdr.executable.core_bridge_check_command();
+    ssh.shell_output(&remote_herdr.platform, &command)
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).trim()
+                    == super::REMOTE_CORE_BRIDGE_CHECK_MARKER
+        })
 }
 
 pub(crate) fn check_saved_ssh(target: &str, session: &str) -> io::Result<()> {
@@ -439,6 +545,44 @@ impl RemoteExecutable {
         let args = Self::session_args(session_name, &["remote-client-bridge"]);
         match self {
             Self::PosixShellPath(_) => format!("exec {} </dev/null", self.command(&args)),
+            Self::WindowsPath(path) => {
+                windows_powershell_streaming_application_command(path, &args)
+            }
+        }
+    }
+
+    fn core_bridge_check_command(&self) -> String {
+        match self {
+            Self::PosixShellPath(path) => format!(
+                "test -x {path} && {}",
+                self.command(&["remote-core-bridge", "--check"])
+            ),
+            Self::WindowsPath(_) => self.command(&["remote-core-bridge", "--check"]),
+        }
+    }
+
+    fn core_bridge_command(&self, options: &RemoteCoreOptions, idle_timeout: bool) -> String {
+        let mut owned_args = vec!["remote-core-bridge".to_string()];
+        if idle_timeout {
+            owned_args.push("--idle-timeout-v1".to_string());
+        }
+        if let Some(session) = options.hc_session.as_deref().filter(|s| !s.is_empty()) {
+            owned_args.push("--hc-session".to_string());
+            owned_args.push(session.to_string());
+        }
+        if let Some(socket) = options.control_socket.as_deref() {
+            owned_args.push("--control-socket".to_string());
+            owned_args.push(socket.to_string_lossy().into_owned());
+        }
+        if let Some(doc) = options.layout_doc.as_deref().filter(|s| !s.is_empty()) {
+            owned_args.push("--layout-doc".to_string());
+            owned_args.push(doc.to_string());
+        }
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        match self {
+            Self::PosixShellPath(_) => {
+                posix_remote_output_command(&format!("exec {}", self.command(&args)))
+            }
             Self::WindowsPath(path) => {
                 windows_powershell_streaming_application_command(path, &args)
             }
@@ -2959,6 +3103,36 @@ pub(super) fn remote_api_bridge_command(
         }
     }
 }
+fn reattach_core_command(
+    program: &str,
+    target: &str,
+    keybindings: RemoteKeybindings,
+    options: &RemoteCoreOptions,
+) -> String {
+    let program = crate::platform::remote_reattach_program(program);
+    let target = crate::platform::remote_reattach_argument(target);
+    let mut command = format!("{program} --remote {target}");
+    if keybindings != RemoteKeybindings::Local {
+        command.push_str(" --remote-keybindings ");
+        command.push_str(keybindings.as_str());
+    }
+    if let Some(session) = options.hc_session.as_deref().filter(|s| !s.is_empty()) {
+        command.push_str(" --hc-session ");
+        command.push_str(&crate::platform::remote_reattach_argument(session));
+    }
+    if let Some(doc) = options.layout_doc.as_deref().filter(|s| !s.is_empty()) {
+        command.push_str(" --layout-doc ");
+        command.push_str(&crate::platform::remote_reattach_argument(doc));
+    }
+    if let Some(socket) = options.control_socket.as_deref() {
+        command.push_str(" --control-socket ");
+        command.push_str(&crate::platform::remote_reattach_argument(
+            &socket.to_string_lossy(),
+        ));
+    }
+    command
+}
+
 fn reattach_command(
     program: &str,
     target: &str,
@@ -5481,6 +5655,34 @@ function Get-Process {
             ),
             "herdr --remote host --handoff"
         );
+    }
+
+    #[test]
+    fn remote_core_bridge_command_and_reattach_include_core_options() {
+        let remote_herdr = RemoteHerdr::for_platform(RemotePlatform {
+            os: "macos",
+            arch: "aarch64",
+        });
+        let options = RemoteCoreOptions {
+            hc_session: Some("s1".into()),
+            control_socket: Some(PathBuf::from("/tmp/c.sock")),
+            layout_doc: Some("work".into()),
+        };
+        assert_eq!(
+            remote_herdr.executable.core_bridge_check_command(),
+            "test -x \"$HOME/.local/bin/herdr\" && \"$HOME/.local/bin/herdr\" remote-core-bridge --check"
+        );
+        assert_eq!(
+            remote_herdr.executable.core_bridge_command(&options, true),
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec \"$HOME/.local/bin/herdr\" remote-core-bridge --idle-timeout-v1 --hc-session s1 --control-socket /tmp/c.sock --layout-doc work"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            reattach_core_command("herdr", "mac", RemoteKeybindings::Local, &options),
+            "herdr --remote mac --hc-session s1 --layout-doc work --control-socket /tmp/c.sock"
+        );
+        assert_eq!(core_socket_identity(&RemoteCoreOptions::default()), "core");
+        assert!(core_socket_identity(&options).starts_with("core-hc-s1-doc-work-"));
     }
 
     #[cfg(windows)]

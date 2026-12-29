@@ -907,17 +907,11 @@ fn initial_workspace_cwd() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-pub(crate) fn run_core_tui(
+pub(crate) fn connect_or_spawn_core_host(
     hc_session: Option<String>,
     control_socket: Option<PathBuf>,
     layout_doc: Option<String>,
-) -> io::Result<()> {
-    crate::platform::terminal_grid_size().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("无法在非交互终端启动 herdr: {err}; 请在终端内运行"),
-        )
-    })?;
+) -> io::Result<(crate::ipc::LocalStream, PathBuf)> {
     let layout_doc_name = resolve_layout_doc_name(layout_doc);
     let control_socket_path = tui_control_socket_path_for_launch(
         control_socket,
@@ -939,6 +933,22 @@ pub(crate) fn run_core_tui(
         )?;
         wait_for_core_host_stream(&client_socket_path, &error_file.0, CORE_HOST_READY_TIMEOUT)?
     };
+    Ok((stream, client_socket_path))
+}
+
+pub(crate) fn run_core_tui(
+    hc_session: Option<String>,
+    control_socket: Option<PathBuf>,
+    layout_doc: Option<String>,
+) -> io::Result<()> {
+    crate::platform::terminal_grid_size().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("无法在非交互终端启动 herdr: {err}; 请在终端内运行"),
+        )
+    })?;
+    let (stream, client_socket_path) =
+        connect_or_spawn_core_host(hc_session, control_socket, layout_doc)?;
 
     crate::client::run_client_with_stream(stream, client_socket_path)
 }

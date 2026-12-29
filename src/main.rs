@@ -560,24 +560,38 @@ fn main() -> io::Result<()> {
         }
     };
 
-    if remote_launch.is_some()
-        && args.get(1).is_some()
-        && !args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "--help" | "-h" | "--version" | "-V" | "--default-config" | "--skill"
-            )
-        })
-    {
-        eprintln!("error: --remote can only be used with the default launch command");
-        eprintln!("run 'herdr --help' for usage");
-        std::process::exit(2);
+    let help_or_info_flag = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--help" | "-h" | "--version" | "-V" | "--default-config" | "--skill"
+        )
+    });
+    if remote_launch.is_some() && args.get(1).is_some() && !help_or_info_flag {
+        let legacy_requested = should_use_legacy_daemon(
+            &args[1..],
+            explicit_legacy_session,
+            std::env::var("HERDR_LEGACY_DAEMON").ok().as_deref(),
+        );
+        let valid_remote_args = if legacy_requested {
+            args[1..].iter().all(|a| a == "--legacy")
+        } else {
+            parse_tui_args(&args[1..], true).is_ok()
+        };
+        if !valid_remote_args {
+            eprintln!("error: --remote can only be used with the default launch command");
+            eprintln!("run 'herdr --help' for usage");
+            std::process::exit(2);
+        }
     }
 
     finish_cli(cli::maybe_run(&args))?;
 
     if args.get(1).map(String::as_str) == Some("remote-api-bridge") {
         return remote::run_remote_api_bridge(&args[2..]);
+    }
+
+    if args.get(1).map(String::as_str) == Some("remote-core-bridge") {
+        return remote::run_remote_core_bridge(&args[2..]);
     }
 
     // Subcommands and flags (no TUI, no logging needed)
@@ -935,8 +949,39 @@ fn main() -> io::Result<()> {
     }
 
     if let Some(remote_launch) = remote_launch {
+        let legacy_requested = should_use_legacy_daemon(
+            &args[1..],
+            explicit_legacy_session,
+            std::env::var("HERDR_LEGACY_DAEMON").ok().as_deref(),
+        );
+        let core_options = if legacy_requested {
+            None
+        } else {
+            match parse_tui_args(&args[1..], true) {
+                Ok(TuiCliAction::Help) => {
+                    platform::begin_cli_output();
+                    println!("usage: herdr --remote <ssh-target> [--hc-session <name>] [--control-socket <path>] [--layout-doc <name>] [--legacy]");
+                    return Ok(());
+                }
+                Ok(TuiCliAction::Run {
+                    hc_session,
+                    control_socket,
+                    layout_doc,
+                }) => Some(remote::RemoteCoreOptions {
+                    hc_session,
+                    control_socket,
+                    layout_doc,
+                }),
+                Err(err) => {
+                    platform::begin_cli_output();
+                    eprintln!("error: {err}");
+                    eprintln!("run 'herdr --help' for usage");
+                    std::process::exit(2);
+                }
+            }
+        };
         let remote_target = remote_launch.target.clone();
-        if let Err(err) = remote::run_remote(remote_launch) {
+        if let Err(err) = remote::run_remote(remote_launch, core_options) {
             eprintln!("error: {err}");
             remote::print_remote_error_hint(&err, &remote_target);
             std::process::exit(1);
@@ -1009,6 +1054,7 @@ fn main() -> io::Result<()> {
                 "ls",
                 "commands",
                 "do",
+                "remote-core-bridge",
                 "remote-client-bridge",
                 "update",
                 "status",

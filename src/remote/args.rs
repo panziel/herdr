@@ -25,6 +25,13 @@ impl RemoteKeybindings {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RemoteCoreOptions {
+    pub(crate) hc_session: Option<String>,
+    pub(crate) control_socket: Option<std::path::PathBuf>,
+    pub(crate) layout_doc: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteLaunch {
     pub(crate) target: String,
