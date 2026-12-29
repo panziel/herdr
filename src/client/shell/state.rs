@@ -63,18 +63,45 @@ pub(super) struct ClientShellLayout {
     pub pane_surface: Rect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum MobileSwitcherTab {
+    #[default]
+    Tabs,
+    Agents,
+    Spaces,
+    Background,
+    More,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClientMobileTarget {
+    SwitcherTab(MobileSwitcherTab),
     Machine(ClientEndpointId),
+    CoreMachine {
+        machine: String,
+        connected: bool,
+    },
+    CoreBackgroundPeek {
+        address: String,
+    },
+    CoreBackgroundKeep {
+        address: String,
+    },
     NewWorkspace,
     Workspace {
         endpoint_id: ClientEndpointId,
         workspace_id: String,
     },
     NewTab,
+    SplitPane,
+    ToggleZoom,
     Tab {
         endpoint_id: ClientEndpointId,
         tab_id: String,
+    },
+    Pane {
+        endpoint_id: ClientEndpointId,
+        pane_id: String,
     },
     Agent {
         endpoint_id: ClientEndpointId,
@@ -123,6 +150,10 @@ pub(super) struct ShellHitMap {
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
     pub(super) mobile_switch: Rect,
+    pub(super) mobile_prev_tab: Rect,
+    pub(super) mobile_next_tab: Rect,
+    pub(super) mobile_zoom: Rect,
+    pub(super) mobile_blocked: Option<(Rect, ClientEndpointId, String)>,
     pub(super) mobile_close: Rect,
     pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
     pub(super) mobile_max_scroll: usize,
@@ -942,6 +973,7 @@ pub(crate) struct ClientShellState {
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
     pub(super) mobile_switcher_scroll: usize,
+    pub(super) mobile_switcher_tab: MobileSwitcherTab,
     pub(super) reveal_focused_workspace: bool,
     pub(super) reveal_mobile_workspace: bool,
     pub(super) mobile_switcher_suspended: bool,
@@ -1122,6 +1154,7 @@ impl ClientShellState {
             pending_agent_reveal: None,
             tab_scroll: 0,
             mobile_switcher_scroll: 0,
+            mobile_switcher_tab: MobileSwitcherTab::Tabs,
             reveal_focused_workspace: true,
             reveal_mobile_workspace: false,
             mobile_switcher_suspended: false,
@@ -1365,6 +1398,7 @@ impl ClientShellState {
         self.agent_scroll = 0;
         self.tab_scroll = 0;
         self.mobile_switcher_scroll = 0;
+        self.mobile_switcher_tab = MobileSwitcherTab::Tabs;
         self.reveal_focused_workspace = true;
         self.reveal_mobile_workspace = false;
         self.mobile_switcher_suspended = false;

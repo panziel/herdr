@@ -61,11 +61,11 @@ fn mobile_layout_reserves_only_client_header() {
     let config = ClientShellConfig::from_config(&Config::default());
     let state = ClientShellState::new(config);
     let layout = state.layout(44, 20);
-    assert_eq!(layout.mobile_header, Rect::new(0, 0, 44, 2));
-    assert_eq!(layout.pane_surface, Rect::new(0, 2, 44, 18));
+    assert_eq!(layout.mobile_header, Rect::new(0, 0, 44, 1));
+    assert_eq!(layout.pane_surface, Rect::new(0, 1, 44, 19));
     assert_eq!(
         state.surface_size(44, 20),
-        ClientSurfaceSize { cols: 44, rows: 18 }
+        ClientSurfaceSize { cols: 44, rows: 19 }
     );
 }
 
@@ -88,6 +88,7 @@ fn mobile_switcher_can_activate_an_online_saved_machine() {
     remote.boot_id = "remote-boot".into();
     state.set_endpoint_snapshot(&endpoint_id, Box::new(remote));
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
 
     let frame = state.compose(44, 30).expect("mobile machine switcher");
     let text = frame
@@ -121,6 +122,7 @@ fn mobile_switcher_can_activate_an_online_saved_machine() {
 
     // Local is still projected until the remote handoff completes.
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
     state.compose(44, 30).unwrap();
     let local = state
         .hits
@@ -152,6 +154,7 @@ fn mobile_switcher_can_activate_an_online_saved_machine() {
     state.mark_endpoint_disconnected(&endpoint_id);
     state.receive_endpoint_unavailable("network lost".into());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
     let stale = state.compose(44, 30).expect("stale mobile switcher");
     let text = stale
         .cells
@@ -218,11 +221,11 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
         .iter()
         .map(|cell| cell.symbol.as_str())
         .collect::<String>();
-    assert!(header_text.contains("client-shell"));
-    assert!(header_text.contains("tab 1"));
-    assert!(header_text.contains("blocked"));
-    assert!(header_text.contains("switch"));
-    assert_eq!(state.hits.mobile_switch, Rect::new(34, 0, 10, 2));
+    assert!(header_text.contains("client-shell"), "{header_text:?}");
+    assert!(header_text.contains("pi"), "{header_text:?}");
+    assert!(header_text.contains("◉1"), "{header_text:?}");
+    assert_eq!(state.hits.mobile_switch.y, 0);
+    assert_eq!(state.hits.mobile_switch.height, 1);
 
     let click = |rect: Rect| {
         RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -232,92 +235,52 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
             modifiers: KeyModifiers::empty(),
         })
     };
+    let switcher_text_of = |frame: &FrameData| {
+        frame
+            .cells
+            .chunks(frame.width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let tab_hit_rect = |state: &ClientShellState, tab: MobileSwitcherTab| {
+        state
+            .hits
+            .mobile_targets
+            .iter()
+            .find_map(|(rect, target)| {
+                matches!(target, ClientMobileTarget::SwitcherTab(t) if *t == tab).then_some(*rect)
+            })
+            .expect("switcher tab hit")
+    };
+
     let opened = state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
     assert!(opened.repaint);
     assert_eq!(state.mode, ClientShellMode::Navigate);
-    let switcher = state.compose(44, 30).expect("mobile switcher");
-    let switcher_text = switcher
-        .cells
-        .chunks(switcher.width as usize)
-        .map(|row| {
-            row.iter()
-                .map(|cell| cell.symbol.as_str())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tabs_frame = state.compose(44, 30).expect("mobile tabs switcher");
+    let tabs_text = switcher_text_of(&tabs_frame);
     assert!(
-        !switcher_text.contains('X'),
+        !tabs_text.contains('X'),
         "switcher must clear the pane surface"
     );
     for expected in [
-        "switch",
-        "close",
-        "agents",
-        "spaces",
-        "+ new workspace",
+        "Tabs",
+        "Agents",
+        "Spaces",
+        "Bg",
+        "More",
+        "[+ new tab]",
         "tabs",
-        "+ new tab",
-        "menu",
-        "settings",
-        "detach",
     ] {
-        assert!(switcher_text.contains(expected), "missing {expected}");
+        assert!(
+            tabs_text.contains(expected),
+            "missing {expected}: {tabs_text}"
+        );
     }
-    let workspace_hit = state
-        .hits
-        .mobile_targets
-        .iter()
-        .find_map(|(rect, target)| {
-            matches!(
-                target,
-                ClientMobileTarget::Workspace { workspace_id, .. } if workspace_id == "ws_1"
-            )
-            .then_some(*rect)
-        })
-        .expect("workspace hit");
-    let focused = state.handle_raw_events(vec![click(workspace_hit)]);
-    assert_eq!(state.mode, ClientShellMode::Terminal);
-    assert!(state.navigate_workspace_id.is_none());
-    assert!(focused.actions.iter().any(|action| matches!(
-        action,
-        ClientShellAction::Endpoint { request, .. }
-            if matches!(
-                &request.method,
-                crate::api::schema::Method::WorkspaceFocus(params)
-                    if params.workspace_id == "ws_1"
-            )
-    )));
-
-    state.compose(44, 30).expect("restored mobile header");
-    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
-    state.compose(44, 30).expect("agent switcher");
-    let agent_hit = state
-        .hits
-        .mobile_targets
-        .iter()
-        .find_map(|(rect, target)| {
-            matches!(
-                target,
-                ClientMobileTarget::Agent { pane_id, .. } if pane_id == "pane_1"
-            )
-            .then_some(*rect)
-        })
-        .expect("agent hit");
-    let focused = state.handle_raw_events(vec![click(agent_hit)]);
-    assert!(focused.actions.iter().any(|action| matches!(
-        action,
-        ClientShellAction::Endpoint { request, .. }
-            if matches!(
-                &request.method,
-                crate::api::schema::Method::PaneFocus(params)
-                    if params.pane_id == "pane_1"
-            )
-    )));
-
-    state.compose(44, 30).expect("restored mobile header");
-    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
-    state.compose(44, 30).expect("tab switcher");
     let tab_hit = state
         .hits
         .mobile_targets
@@ -343,6 +306,82 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
                     if params.tab_id == "tab_1"
             )
     )));
+
+    // 切换到 Spaces 分段并验证工作区点击聚焦。
+    state.compose(44, 30).expect("restored mobile header");
+    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    state.compose(44, 30).expect("switcher");
+    state.handle_raw_events(vec![click(tab_hit_rect(&state, MobileSwitcherTab::Spaces))]);
+    let spaces_frame = state.compose(44, 30).expect("spaces switcher");
+    let spaces_text = switcher_text_of(&spaces_frame);
+    assert!(spaces_text.contains("+ new workspace"), "{spaces_text}");
+    let workspace_hit = state
+        .hits
+        .mobile_targets
+        .iter()
+        .find_map(|(rect, target)| {
+            matches!(
+                target,
+                ClientMobileTarget::Workspace { workspace_id, .. } if workspace_id == "ws_1"
+            )
+            .then_some(*rect)
+        })
+        .expect("workspace hit");
+    let focused = state.handle_raw_events(vec![click(workspace_hit)]);
+    assert_eq!(state.mode, ClientShellMode::Terminal);
+    assert!(state.navigate_workspace_id.is_none());
+    assert!(focused.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::WorkspaceFocus(params)
+                    if params.workspace_id == "ws_1"
+            )
+    )));
+
+    // 切换到 Agents 分段并验证 agent 点击聚焦。
+    state.compose(44, 30).expect("restored mobile header");
+    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    state.compose(44, 30).expect("switcher");
+    state.handle_raw_events(vec![click(tab_hit_rect(&state, MobileSwitcherTab::Agents))]);
+    state.compose(44, 30).expect("agent switcher");
+    let agent_hit = state
+        .hits
+        .mobile_targets
+        .iter()
+        .find_map(|(rect, target)| {
+            matches!(
+                target,
+                ClientMobileTarget::Agent { pane_id, .. } if pane_id == "pane_1"
+            )
+            .then_some(*rect)
+        })
+        .expect("agent hit");
+    let focused = state.handle_raw_events(vec![click(agent_hit)]);
+    assert!(focused.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::PaneFocus(params)
+                    if params.pane_id == "pane_1"
+            )
+    )));
+
+    // 切换到 More 分段并验证 menu 条目。
+    state.compose(44, 30).expect("restored mobile header");
+    state.handle_raw_events(vec![click(state.hits.mobile_switch)]);
+    state.compose(44, 30).expect("switcher");
+    state.handle_raw_events(vec![click(tab_hit_rect(&state, MobileSwitcherTab::More))]);
+    let more_frame = state.compose(44, 30).expect("more switcher");
+    let more_text = switcher_text_of(&more_frame);
+    for expected in ["menu", "settings", "detach"] {
+        assert!(
+            more_text.contains(expected),
+            "missing {expected}: {more_text}"
+        );
+    }
 }
 
 #[test]
@@ -388,6 +427,7 @@ fn mobile_background_workspace_card_shows_its_own_branch_and_name() {
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
     state.navigate_workspace_id = state.navigation_target(&ClientEndpointId::Local, "ws_2");
     let frame = state.compose(44, 30).expect("mobile switcher");
     let row_text = |y: u16| {
@@ -417,9 +457,18 @@ fn mobile_background_workspace_card_shows_its_own_branch_and_name() {
     assert!(!title.contains("main"), "{title:?}");
     assert!(body.contains("background"), "{body:?}");
     assert!(!body.contains("client-shell"), "{body:?}");
-    // 标签页行按列表序号命名，不按 tab 编号。
-    let text = (0..frame.height)
-        .map(row_text)
+    // 标签页行按列表序号命名，不按 tab 编号（在 Tabs 分段中验证）。
+    state.mobile_switcher_tab = MobileSwitcherTab::Tabs;
+    let tabs_frame = state.compose(44, 30).expect("mobile tabs switcher");
+    let text = (0..tabs_frame.height)
+        .map(|y| {
+            let width = usize::from(tabs_frame.width);
+            let start = usize::from(y) * width;
+            tabs_frame.cells[start..start + width]
+                .iter()
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("2 · logs"), "{text}");
@@ -444,6 +493,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     };
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Tabs;
     state.compose(44, 30).expect("mobile create switcher");
     let new_tab = state
         .hits
@@ -467,6 +517,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     assert_eq!(state.mode, ClientShellMode::Terminal);
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
     state.compose(44, 30).expect("mobile workspace switcher");
     let new_workspace = state
         .hits
@@ -492,6 +543,7 @@ fn mobile_switcher_create_and_menu_rows_reuse_client_actions() {
     assert_eq!(state.mode, ClientShellMode::Terminal);
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
     state.compose(44, 30).expect("mobile menu switcher");
     let settings = state
         .hits
@@ -524,6 +576,7 @@ fn mobile_menu_keeps_inert_notes_open_and_cancel_without_workspace_in_navigate()
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
     state.compose(44, 30).expect("mobile switcher");
     let inert_notes = state
         .hits
@@ -643,6 +696,7 @@ fn mobile_switcher_scroll_close_and_width_transition_clear_mobile_hits() {
         row: state.hits.mobile_switch.y,
         modifiers: KeyModifiers::empty(),
     })]);
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
     state.compose(44, 10).expect("mobile switcher");
     let wheel = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -718,8 +772,7 @@ fn mobile_switcher_cards_follow_the_sidebar_card_grammar() {
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.mode = ClientShellMode::Navigate;
-    let frame = state.compose(44, 30).expect("mobile switcher");
-    let row_text = |y: u16| {
+    let frame_row_text = |frame: &FrameData, y: u16| {
         let width = usize::from(frame.width);
         let start = usize::from(y) * width;
         frame.cells[start..start + width]
@@ -727,7 +780,7 @@ fn mobile_switcher_cards_follow_the_sidebar_card_grammar() {
             .map(|cell| cell.symbol.as_str())
             .collect::<String>()
     };
-    let rect_of = |target: &ClientMobileTarget| {
+    let rect_of = |state: &ClientShellState, target: &ClientMobileTarget| {
         state
             .hits
             .mobile_targets
@@ -736,33 +789,51 @@ fn mobile_switcher_cards_follow_the_sidebar_card_grammar() {
             .map(|(rect, _)| *rect)
             .expect("target hit")
     };
+
     // agents 卡 = 侧栏 compact agents 卡：space 名压上边框，框里是名字与右对齐状态。
-    let agent = rect_of(&ClientMobileTarget::Agent {
-        endpoint_id: ClientEndpointId::Local,
-        pane_id: "pane_1".into(),
-    });
-    let title = row_text(agent.y);
-    let body = row_text(agent.y + 1);
+    state.mobile_switcher_tab = MobileSwitcherTab::Agents;
+    let agents_frame = state.compose(44, 30).expect("mobile agents switcher");
+    let agent = rect_of(
+        &state,
+        &ClientMobileTarget::Agent {
+            endpoint_id: ClientEndpointId::Local,
+            pane_id: "pane_1".into(),
+        },
+    );
+    let title = frame_row_text(&agents_frame, agent.y);
+    let body = frame_row_text(&agents_frame, agent.y + 1);
     assert!(title.contains("client-shell"), "{title:?}");
     assert!(body.contains("pi"), "{body:?}");
     assert!(
         body.trim_end_matches(['│', ' ']).ends_with("running"),
         "{body:?}"
     );
+
     // spaces 卡 = 侧栏 compact spaces 卡：分支压上边框，框里是工作区名。
-    let space = rect_of(&ClientMobileTarget::Workspace {
-        endpoint_id: ClientEndpointId::Local,
-        workspace_id: "ws_1".into(),
-    });
-    assert!(row_text(space.y).contains("main"), "{title:?}");
-    assert!(row_text(space.y + 1).contains("client-shell"), "{body:?}");
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
+    let spaces_frame = state.compose(44, 30).expect("mobile spaces switcher");
+    let space = rect_of(
+        &state,
+        &ClientMobileTarget::Workspace {
+            endpoint_id: ClientEndpointId::Local,
+            workspace_id: "ws_1".into(),
+        },
+    );
+    assert!(frame_row_text(&spaces_frame, space.y).contains("main"));
+    assert!(frame_row_text(&spaces_frame, space.y + 1).contains("client-shell"));
+
     // tabs 卡：tab 内的 agent 名压上边框，框里是 tab 名与状态。
-    let tab = rect_of(&ClientMobileTarget::Tab {
-        endpoint_id: ClientEndpointId::Local,
-        tab_id: "tab_1".into(),
-    });
-    let tab_title = row_text(tab.y);
-    let tab_body = row_text(tab.y + 1);
+    state.mobile_switcher_tab = MobileSwitcherTab::Tabs;
+    let tabs_frame = state.compose(44, 30).expect("mobile tabs switcher");
+    let tab = rect_of(
+        &state,
+        &ClientMobileTarget::Tab {
+            endpoint_id: ClientEndpointId::Local,
+            tab_id: "tab_1".into(),
+        },
+    );
+    let tab_title = frame_row_text(&tabs_frame, tab.y);
+    let tab_body = frame_row_text(&tabs_frame, tab.y + 1);
     assert!(tab_title.contains("pi"), "{tab_title:?}");
     assert!(tab_body.contains("tab 1"), "{tab_body:?}");
     assert!(
@@ -795,6 +866,7 @@ fn mobile_switcher_cards_truncate_titles_on_narrow_widths() {
     state.set_snapshot(Box::new(projected));
     state.set_pane_surface(surface());
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Agents;
     let frame = state.compose(32, 30).expect("narrow switcher");
     let row_text = |y: u16| {
         let width = usize::from(frame.width);
@@ -820,4 +892,309 @@ fn mobile_switcher_cards_truncate_titles_on_narrow_widths() {
         body.trim_end_matches(['│', ' ']).ends_with("running"),
         "{body:?}"
     );
+}
+
+fn display_row_text(frame: &FrameData, y: u16) -> String {
+    let width = usize::from(frame.width);
+    let start = usize::from(y) * width;
+    let mut out = String::new();
+    let mut x = 0usize;
+    while x < width {
+        let sym = frame.cells[start + x].symbol.as_str();
+        out.push_str(sym);
+        x += unicode_width::UnicodeWidthStr::width(sym).max(1);
+    }
+    out
+}
+
+#[test]
+fn mobile_single_row_header_displays_focused_pane_name_and_remote_badge() {
+    let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.workspaces[0].label = "herdr".into();
+    projected.panes[0].label = Some("api-server".into());
+    projected.panes[0].cwd = Some("/data/Projects/Source/herdr".into());
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(surface());
+
+    let header = display_row_text(&state.compose(48, 20).expect("header"), 0);
+    assert!(header.contains("herdr · api-server"), "{header:?}");
+
+    // 远端聚焦终端应带 🌐 前缀。
+    state.core_state = Some((
+        ClientEndpointId::Local,
+        state.active_snapshot_generation.unwrap_or(0),
+        crate::protocol::endpoint::EndpointCoreState {
+            boot_id: "b1".into(),
+            revision: 1,
+            focused_remote_terminal: true,
+            background_terminals: Vec::new(),
+            machines: Vec::new(),
+        },
+    ));
+    let remote_header = display_row_text(&state.compose(48, 20).expect("remote header"), 0);
+    assert!(
+        remote_header.contains(&format!("{badge} api-server")),
+        "{remote_header:?}"
+    );
+
+    // 32 列窄屏优先保证 pane 名字可见，省略工作区前缀。
+    let narrow_header = display_row_text(&state.compose(32, 20).expect("narrow header"), 0);
+    assert!(
+        narrow_header.contains(&format!("{badge} api-server")),
+        "{narrow_header:?}"
+    );
+
+    // 无人工命名/agent 名时回退 cwd 末级目录名，且与工作区同名时不重复拼接。
+    projected.panes[0].label = None;
+    projected.panes[0].cwd = Some("/tmp/herdr".into());
+    state.core_state = None;
+    state.set_snapshot(Box::new(projected));
+    let cwd_header = display_row_text(&state.compose(48, 20).expect("cwd header"), 0);
+    assert!(cwd_header.contains("herdr"), "{cwd_header:?}");
+    assert!(!cwd_header.contains("herdr · herdr"), "{cwd_header:?}");
+}
+
+#[test]
+fn mobile_header_quick_buttons_jump_blocked_step_tabs_and_zoom() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.tabs.push(ClientShellTab {
+        tab_id: "tab_2".into(),
+        workspace_id: "ws_1".into(),
+        number: 2,
+        label: "logs".into(),
+        custom_label: true,
+        zoomed: false,
+        focused: false,
+        agent_status: AgentStatus::Idle,
+    });
+    projected.panes.push(crate::protocol::ClientShellPane {
+        pane_id: "pane_2".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        label: Some("worker".into()),
+        cwd: Some("/tmp".into()),
+        foreground_cwd: None,
+        focused: false,
+        right_click_passthrough: false,
+        floating: None,
+    });
+    projected.agents.push(ClientShellAgent {
+        pane_id: "pane_2".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("codex".into()),
+        display_agent: Some("codex".into()),
+        agent: Some("codex".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Blocked,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+    });
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+
+    let header = display_row_text(&state.compose(48, 20).expect("quick header"), 0);
+    assert!(header.contains("1/2"), "{header:?}");
+    assert!(header.contains("◉1"), "{header:?}");
+    assert!(header.contains("⤢"), "{header:?}");
+
+    let click = |rect: Rect| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+
+    // 点击 blocked 徽章直跳 pane_2。
+    let (blocked_rect, _, _) = state.hits.mobile_blocked.clone().expect("blocked hit");
+    let jumped = state.handle_raw_events(vec![click(blocked_rect)]);
+    assert!(jumped.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::PaneFocus(params) if params.pane_id == "pane_2"
+            )
+    )));
+
+    // 点击 › 切换到 tab_2。
+    let next_tab = state.handle_raw_events(vec![click(state.hits.mobile_next_tab)]);
+    assert!(next_tab.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(
+                &request.method,
+                crate::api::schema::Method::TabFocus(params) if params.tab_id == "tab_2"
+            )
+    )));
+
+    // 点击 ⤢ 触发 Zoom。
+    let zoomed = state.handle_raw_events(vec![click(state.hits.mobile_zoom)]);
+    assert!(zoomed.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(&request.method, crate::api::schema::Method::PaneZoom(_))
+    )));
+}
+
+#[test]
+fn mobile_switcher_tabs_background_and_core_machines_actions() {
+    let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.panes.push(crate::protocol::ClientShellPane {
+        pane_id: "pane_2".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        label: Some("worker".into()),
+        cwd: Some("/tmp".into()),
+        foreground_cwd: None,
+        focused: false,
+        right_click_passthrough: false,
+        floating: None,
+    });
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state.core_state = Some((
+        ClientEndpointId::Local,
+        state.active_snapshot_generation.unwrap_or(0),
+        crate::protocol::endpoint::EndpointCoreState {
+            boot_id: "b1".into(),
+            revision: 1,
+            focused_remote_terminal: false,
+            background_terminals: vec![
+                crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                    address: "prod/t9".into(),
+                    label: "codex".into(),
+                    cwd: "/srv".into(),
+                    machine: Some("prod".into()),
+                    status: AgentStatus::Blocked,
+                    parent: None,
+                    peeking: false,
+                },
+                crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                    address: "t10".into(),
+                    label: "shell".into(),
+                    cwd: "/tmp".into(),
+                    machine: None,
+                    status: AgentStatus::Idle,
+                    parent: None,
+                    peeking: true,
+                },
+            ],
+            machines: vec![
+                crate::protocol::endpoint::EndpointCoreMachine {
+                    name: "prod".into(),
+                    host: "prod.local".into(),
+                    state: "connected".into(),
+                    temporary: false,
+                },
+                crate::protocol::endpoint::EndpointCoreMachine {
+                    name: "dev".into(),
+                    host: "dev.local".into(),
+                    state: "offline".into(),
+                    temporary: false,
+                },
+            ],
+        },
+    ));
+
+    let click = |rect: Rect| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+
+    // Tabs 分段展示当前 tab 的多窗格列表及 split/zoom 快捷动作。
+    state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Tabs;
+    let tabs_frame = state.compose(48, 24).expect("tabs switcher");
+    let tabs_text = (0..tabs_frame.height)
+        .map(|y| display_row_text(&tabs_frame, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tabs_text.contains("panes"), "{tabs_text}");
+    assert!(tabs_text.contains("worker"), "{tabs_text}");
+    assert!(tabs_text.contains("[split]"), "{tabs_text}");
+    assert!(tabs_text.contains("[zoom]"), "{tabs_text}");
+
+    let split_rect = state
+        .hits
+        .mobile_targets
+        .iter()
+        .find_map(|(r, t)| matches!(t, ClientMobileTarget::SplitPane).then_some(*r))
+        .expect("split target");
+    let split_out = state.handle_raw_events(vec![click(split_rect)]);
+    assert!(split_out.actions.iter().any(|action| matches!(
+        action,
+        ClientShellAction::Endpoint { request, .. }
+            if matches!(&request.method, crate::api::schema::Method::PaneSplit(_))
+    )));
+
+    // Bg 分段展示远端 🌐 与本机游离态终端，支持 peek 和 keep。
+    state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Background;
+    let bg_frame = state.compose(48, 24).expect("bg switcher");
+    let bg_text = (0..bg_frame.height)
+        .map(|y| display_row_text(&bg_frame, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        bg_text.contains(&format!("{badge} prod/codex")),
+        "{bg_text}"
+    );
+    assert!(bg_text.contains("[peek]"), "{bg_text}");
+    assert!(bg_text.contains("[hide]"), "{bg_text}");
+    assert!(bg_text.contains("[keep]"), "{bg_text}");
+
+    let keep_rect = state
+        .hits
+        .mobile_targets
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, ClientMobileTarget::CoreBackgroundKeep { address } if address == "prod/t9")
+                .then_some(*r)
+        })
+        .expect("keep target");
+    let keep_cell_idx =
+        usize::from(keep_rect.y) * usize::from(bg_frame.width) + usize::from(keep_rect.x);
+    assert_eq!(bg_frame.cells[keep_cell_idx].symbol, "[");
+    let keep_out = state.handle_raw_events(vec![click(keep_rect)]);
+    assert!(!keep_out.requests.is_empty());
+
+    // More 分段展示 herdr-core machines，已连接发送 OpenOnMachine，未连接发送 ConnectMachine。
+    state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::More;
+    let more_frame = state.compose(48, 24).expect("more switcher");
+    let more_text = (0..more_frame.height)
+        .map(|y| display_row_text(&more_frame, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(more_text.contains("herdr-core"), "{more_text}");
+    assert!(more_text.contains("prod"), "{more_text}");
+    assert!(more_text.contains("dev"), "{more_text}");
+
+    let dev_rect = state
+        .hits
+        .mobile_targets
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, ClientMobileTarget::CoreMachine { machine, connected: false } if machine == "dev")
+                .then_some(*r)
+        })
+        .expect("dev core machine target");
+    let dev_out = state.handle_raw_events(vec![click(dev_rect)]);
+    assert!(!dev_out.requests.is_empty());
 }

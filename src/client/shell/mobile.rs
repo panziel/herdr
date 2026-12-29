@@ -8,29 +8,32 @@ use ratatui::{
 
 use super::render::{display_width, put_segment, put_text};
 use super::*;
+use crate::protocol::{ClientShellAgent, ClientShellPane};
 
-const MOBILE_BUTTON_WIDTH: u16 = 10;
-
+const CLOSE_BUTTON_WIDTH: u16 = 3;
 /// 圆角卡片高度（上下边框 + 一行内容）。
 const MOBILE_CARD_HEIGHT: u16 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MobileItemKind {
-    /// 压线分区标题。
     Section,
-    /// 圆角卡片对象（agents / spaces / tabs），与侧栏 compact 卡片同款。
     Card,
-    /// 普通行（机器、动作、菜单）。
     Row,
+}
+
+struct MobileHitSpan {
+    offset: u16,
+    width: u16,
+    target: ClientMobileTarget,
 }
 
 struct MobileItem {
     kind: MobileItemKind,
     lines: Vec<Line<'static>>,
-    /// 条目上方的空行数：卡片之间与分区之前留白，动作/菜单词条紧贴分区。
     gap: u16,
     background: Color,
     target: Option<ClientMobileTarget>,
+    inline_targets: Vec<MobileHitSpan>,
 }
 
 impl MobileItem {
@@ -45,6 +48,22 @@ impl MobileItem {
             gap: 0,
             background,
             target,
+            inline_targets: Vec::new(),
+        }
+    }
+
+    fn inline_row(
+        line: Line<'static>,
+        background: Color,
+        inline_targets: Vec<MobileHitSpan>,
+    ) -> Self {
+        Self {
+            kind: MobileItemKind::Row,
+            lines: vec![line],
+            gap: 0,
+            background,
+            target: None,
+            inline_targets,
         }
     }
 
@@ -55,6 +74,7 @@ impl MobileItem {
             gap: 0,
             background,
             target: Some(target),
+            inline_targets: Vec::new(),
         }
     }
 
@@ -80,6 +100,7 @@ impl MobileItem {
             gap: 0,
             background: palette.panel_bg,
             target: None,
+            inline_targets: Vec::new(),
         }
     }
 
@@ -98,10 +119,128 @@ impl MobileItem {
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn cwd_leaf_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.trim_end_matches(['/', '\\']);
+    if normalized.is_empty() {
+        return Some("/");
+    }
+    normalized
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+fn pane_base_display_name(
+    pane: &ClientShellPane,
+    agent: Option<&ClientShellAgent>,
+) -> Option<String> {
+    if let Some(name) = agent
+        .and_then(|a| non_empty_trimmed(a.title.as_deref()))
+        .or_else(|| non_empty_trimmed(pane.label.as_deref()))
+        .or_else(|| agent.and_then(|a| non_empty_trimmed(a.display_agent.as_deref())))
+        .or_else(|| agent.and_then(|a| non_empty_trimmed(a.name.as_deref())))
+        .or_else(|| agent.and_then(|a| non_empty_trimmed(a.agent.as_deref())))
+        .or_else(|| agent.and_then(|a| non_empty_trimmed(a.terminal_title_stripped.as_deref())))
+        .or_else(|| agent.and_then(|a| non_empty_trimmed(a.terminal_title.as_deref())))
+    {
+        return Some(name.to_owned());
+    }
+    pane.foreground_cwd
+        .as_deref()
+        .and_then(cwd_leaf_name)
+        .or_else(|| pane.cwd.as_deref().and_then(cwd_leaf_name))
+        .map(str::to_owned)
+}
+
+fn focused_pane_display_name(
+    snapshot: &ClientShellSnapshot,
+    focused_remote: bool,
+) -> Option<String> {
+    let pane = snapshot
+        .focused_pane_id
+        .as_deref()
+        .and_then(|id| snapshot.panes.iter().find(|p| p.pane_id == id))
+        .or_else(|| snapshot.panes.iter().find(|p| p.focused));
+    let agent = pane.and_then(|p| snapshot.agents.iter().find(|a| a.pane_id == p.pane_id));
+    let base = pane.and_then(|p| pane_base_display_name(p, agent));
+    if focused_remote {
+        let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+        return Some(match base {
+            Some(name) => format!("{badge} {name}"),
+            None => format!("{badge} remote"),
+        });
+    }
+    base
+}
+
+fn blocked_agent_summary(
+    endpoints: &[ClientShellEndpoint],
+) -> (usize, Option<(ClientEndpointId, String)>) {
+    let mut count = 0usize;
+    let mut first = None;
+    for endpoint in endpoints {
+        let Some(snapshot) = endpoint.snapshot.as_deref() else {
+            continue;
+        };
+        for agent in &snapshot.agents {
+            if agent.agent_status == crate::api::schema::AgentStatus::Blocked {
+                count += 1;
+                if first.is_none() {
+                    first = Some((endpoint.endpoint_id.clone(), agent.pane_id.clone()));
+                }
+            }
+        }
+    }
+    (count, first)
+}
+
+fn focused_tab_and_counts(
+    snapshot: &ClientShellSnapshot,
+) -> (Option<&ClientShellTab>, usize, usize, usize) {
+    let Some(ws_id) = snapshot.focused_workspace_id.as_deref() else {
+        return (None, 0, 0, 0);
+    };
+    let tabs: Vec<&ClientShellTab> = snapshot
+        .tabs
+        .iter()
+        .filter(|t| t.workspace_id == ws_id)
+        .collect();
+    let tab_count = tabs.len();
+    let active_idx = snapshot
+        .focused_tab_id
+        .as_deref()
+        .and_then(|id| tabs.iter().position(|t| t.tab_id == id))
+        .or_else(|| tabs.iter().position(|t| t.focused))
+        .unwrap_or(0);
+    let active_tab = tabs.get(active_idx).copied();
+    let pane_count = active_tab
+        .map(|tab| {
+            snapshot
+                .panes
+                .iter()
+                .filter(|p| p.tab_id == tab.tab_id)
+                .count()
+        })
+        .unwrap_or(0);
+    (active_tab, active_idx, tab_count, pane_count)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_mobile_header(
     buffer: &mut Buffer,
     area: Rect,
     snapshot: &ClientShellSnapshot,
+    endpoints: &[ClientShellEndpoint],
+    _active_endpoint_id: &ClientEndpointId,
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
@@ -109,31 +248,111 @@ pub(super) fn render_mobile_header(
         return;
     }
     let palette = &config.palette;
+    let y = area.y;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
-    let button_width = MOBILE_BUTTON_WIDTH.min(area.width);
-    let button = Rect::new(
-        area.right().saturating_sub(button_width),
-        area.y,
-        button_width,
-        area.height,
-    );
-    hits.mobile_switch = button;
-    let status_width = button.x.saturating_sub(area.x).saturating_sub(1);
-    let status = Rect::new(area.x, area.y, status_width, area.height);
-    render_header_status(buffer, status, snapshot, config);
-    render_header_button(buffer, button, snapshot, config);
-}
 
-fn render_header_status(
-    buffer: &mut Buffer,
-    area: Rect,
-    snapshot: &ClientShellSnapshot,
-    config: &ClientShellConfig,
-) {
-    if area.is_empty() {
+    let (active_tab, active_tab_idx, tab_count, pane_count) = focused_tab_and_counts(snapshot);
+    let show_zoom = active_tab.is_some_and(|tab| tab.zoomed || pane_count >= 2);
+    let show_tab_nav = tab_count >= 2;
+    let (blocked_count, first_blocked) = blocked_agent_summary(endpoints);
+    let mut right = area.right();
+
+    // 右侧按优先级从右向左分配快捷热区：zoom -> prev/next tab -> blocked 跳转。
+    if show_zoom && right.saturating_sub(area.x) >= 12 {
+        let zoomed = active_tab.is_some_and(|tab| tab.zoomed);
+        let (label, fg) = if zoomed {
+            (" ⤡ ", palette.accent)
+        } else {
+            (" ⤢ ", palette.overlay1)
+        };
+        let width = display_width(label);
+        let rect = Rect::new(right.saturating_sub(width), y, width, 1);
+        buffer.set_style(rect, Style::default().bg(palette.surface0));
+        put_text(
+            buffer,
+            rect.x,
+            y,
+            rect.width,
+            label,
+            Style::default()
+                .fg(fg)
+                .bg(palette.surface0)
+                .add_modifier(if zoomed {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        );
+        hits.mobile_zoom = rect;
+        right = rect.x;
+    }
+
+    if show_tab_nav && right.saturating_sub(area.x) >= 14 {
+        let (prev_label, next_label) = if area.width < 40 {
+            ("‹ ", " ›")
+        } else {
+            (" ‹ ", " › ")
+        };
+        let next_w = display_width(next_label);
+        let next_rect = Rect::new(right.saturating_sub(next_w), y, next_w, 1);
+        buffer.set_style(next_rect, Style::default().bg(palette.surface0));
+        put_text(
+            buffer,
+            next_rect.x,
+            y,
+            next_rect.width,
+            next_label,
+            Style::default().fg(palette.text).bg(palette.surface0),
+        );
+        hits.mobile_next_tab = next_rect;
+        right = next_rect.x;
+
+        let prev_w = display_width(prev_label);
+        let prev_rect = Rect::new(right.saturating_sub(prev_w), y, prev_w, 1);
+        buffer.set_style(prev_rect, Style::default().bg(palette.surface0));
+        put_text(
+            buffer,
+            prev_rect.x,
+            y,
+            prev_rect.width,
+            prev_label,
+            Style::default().fg(palette.text).bg(palette.surface0),
+        );
+        hits.mobile_prev_tab = prev_rect;
+        right = prev_rect.x;
+    }
+
+    if blocked_count > 0 {
+        if let Some((endpoint_id, pane_id)) = first_blocked {
+            let badge = format!(" ◉{blocked_count} ");
+            let width = display_width(&badge);
+            if right.saturating_sub(area.x) >= width.saturating_add(8) {
+                let rect = Rect::new(right.saturating_sub(width), y, width, 1);
+                buffer.set_style(rect, Style::default().bg(palette.panel_bg));
+                put_text(
+                    buffer,
+                    rect.x,
+                    y,
+                    rect.width,
+                    &badge,
+                    Style::default()
+                        .fg(palette.red)
+                        .bg(palette.panel_bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+                hits.mobile_blocked = Some((rect, endpoint_id, pane_id));
+                right = rect.x;
+            }
+        }
+    }
+
+    let left_width = right.saturating_sub(area.x);
+    let left_area = Rect::new(area.x, y, left_width, 1);
+    hits.mobile_switch = left_area;
+    if left_area.is_empty() {
         return;
     }
-    let palette = &config.palette;
+
     let Some(workspace) = snapshot.focused_workspace_id.as_deref().and_then(|id| {
         snapshot
             .workspaces
@@ -142,273 +361,258 @@ fn render_header_status(
     }) else {
         put_text(
             buffer,
-            area.x,
-            area.y,
-            area.width,
-            " no workspace",
-            Style::default().fg(palette.text).bg(palette.panel_bg),
+            left_area.x,
+            y,
+            left_area.width,
+            " ☰ no workspace",
+            Style::default()
+                .fg(palette.text)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
         );
         return;
     };
-    let tab_status = compact_tab_status(snapshot, workspace);
-    let tab_width = display_width(&tab_status).saturating_add(1).min(area.width);
-    let name_width = area.width.saturating_sub(tab_width);
-    put_text(
+
+    let focused_remote = core_state.is_some_and(|s| s.focused_remote_terminal);
+    let focused_status = snapshot
+        .focused_pane_id
+        .as_deref()
+        .and_then(|id| snapshot.agents.iter().find(|a| a.pane_id == id))
+        .map(|a| a.agent_status)
+        .unwrap_or(workspace.agent_status);
+
+    let mut x = left_area.x;
+    x = put_segment(
         buffer,
-        area.x,
-        area.y,
-        name_width.min(3),
-        &format!(
-            " {} ",
-            status_icon(workspace.agent_status, config.status_indicators)
-        ),
+        x,
+        y,
+        left_area.right(),
+        " ☰ ",
         Style::default()
-            .fg(status_color(workspace.agent_status, palette))
-            .bg(palette.panel_bg),
-    );
-    put_text(
-        buffer,
-        area.x.saturating_add(3),
-        area.y,
-        name_width.saturating_sub(3),
-        &crate::ui::truncate_end(&workspace.label, usize::from(name_width.saturating_sub(4))),
-        Style::default()
-            .fg(palette.text)
+            .fg(palette.overlay1)
             .bg(palette.panel_bg)
             .add_modifier(Modifier::BOLD),
     );
-    put_text(
+    let icon = format!("{} ", status_icon(focused_status, config.status_indicators));
+    x = put_segment(
         buffer,
-        area.right().saturating_sub(tab_width).saturating_add(1),
-        area.y,
-        tab_width.saturating_sub(1),
-        &tab_status,
-        Style::default().fg(palette.overlay1).bg(palette.panel_bg),
-    );
-    if area.height > 1 {
-        render_agent_summary(
-            buffer,
-            Rect::new(area.x, area.y + 1, area.width, 1),
-            snapshot,
-            config,
-        );
-    }
-}
-
-fn render_header_button(
-    buffer: &mut Buffer,
-    area: Rect,
-    snapshot: &ClientShellSnapshot,
-    config: &ClientShellConfig,
-) {
-    if area.is_empty() {
-        return;
-    }
-    let palette = &config.palette;
-    buffer.set_style(area, Style::default().bg(palette.surface0));
-    for y in area.y..area.bottom() {
-        put_text(
-            buffer,
-            area.x,
-            y,
-            1,
-            "│",
-            Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.surface0),
-        );
-    }
-    let label_y = if area.height > 1 { area.y + 1 } else { area.y };
-    let label = "switch";
-    let label_width = display_width(label);
-    put_text(
-        buffer,
-        area.x
-            .saturating_add(1)
-            .saturating_add(area.width.saturating_sub(1 + label_width) / 2),
-        label_y,
-        area.width.saturating_sub(1),
-        label,
+        x,
+        y,
+        left_area.right(),
+        &icon,
         Style::default()
-            .fg(palette.text)
-            .bg(palette.surface0)
-            .add_modifier(Modifier::BOLD),
+            .fg(status_color(focused_status, palette))
+            .bg(palette.panel_bg),
     );
-    if snapshot
-        .agents
-        .iter()
-        .any(|agent| agent.agent_status == crate::api::schema::AgentStatus::Blocked)
-    {
-        put_text(
-            buffer,
-            area.right().saturating_sub(1),
-            area.y,
-            1,
-            status_icon(
-                crate::api::schema::AgentStatus::Blocked,
-                config.status_indicators,
-            ),
-            Style::default().fg(palette.red).bg(palette.surface0),
-        );
-    }
-}
 
-fn compact_tab_status(snapshot: &ClientShellSnapshot, workspace: &ClientShellWorkspace) -> String {
-    let tabs = snapshot
-        .tabs
-        .iter()
-        .filter(|tab| tab.workspace_id == workspace.workspace_id)
-        .collect::<Vec<_>>();
-    let active = tabs
-        .iter()
-        .position(|tab| tab.tab_id == workspace.active_tab_id)
-        .unwrap_or(0);
-    let label = tabs
-        .get(active)
-        .map(|tab| tab.label.as_str())
-        .unwrap_or("1");
-    if tabs.len() <= 1 {
-        format!("tab {label}")
+    let tab_counter = if tab_count >= 2 {
+        format!(" {}/{}", active_tab_idx + 1, tab_count)
     } else {
-        format!("tab {label} · {}/{}", active + 1, tabs.len())
-    }
-}
+        String::new()
+    };
+    let counter_width = display_width(&tab_counter);
+    let avail = left_area.right().saturating_sub(x);
+    let text_budget = avail.saturating_sub(counter_width).saturating_sub(1);
 
-fn render_agent_summary(
-    buffer: &mut Buffer,
-    area: Rect,
-    snapshot: &ClientShellSnapshot,
-    config: &ClientShellConfig,
-) {
-    use crate::api::schema::AgentStatus;
-    let counts = [
-        (AgentStatus::Blocked, "blocked"),
-        (AgentStatus::Done, "done"),
-        (AgentStatus::Working, "working"),
-        (AgentStatus::Idle, "idle"),
-    ]
-    .map(|(status, label)| {
-        (
-            status,
-            label,
-            snapshot
-                .agents
-                .iter()
-                .filter(|agent| agent.agent_status == status)
-                .count(),
-        )
-    });
-    let total = counts.iter().map(|(_, _, count)| count).sum::<usize>();
-    let pending = counts[..3].iter().map(|(_, _, count)| count).sum::<usize>();
-    if total == 0 {
-        put_text(
-            buffer,
-            area.x,
-            area.y,
-            area.width,
-            " no agents",
-            Style::default()
-                .fg(config.palette.overlay1)
-                .bg(config.palette.panel_bg),
-        );
-        return;
-    }
-    if pending == 0 {
-        put_text(
-            buffer,
-            area.x,
-            area.y,
-            area.width,
-            " all idle",
-            Style::default()
-                .fg(config.palette.overlay1)
-                .bg(config.palette.panel_bg),
-        );
-        return;
-    }
+    let pane_name = focused_pane_display_name(snapshot, focused_remote);
+    let badge_prefix = format!("{} ", crate::terminal::REMOTE_TERMINAL_BADGE);
+    let base_pane_name = pane_name
+        .as_deref()
+        .map(|s| s.strip_prefix(&badge_prefix).unwrap_or(s));
+    let pane_differs = base_pane_name.is_some_and(|name| name != workspace.label);
 
-    let mut x = area.x.saturating_add(1);
-    let mut shown = 0usize;
-    let mut omitted = false;
-    for (status, label, count) in counts {
-        if count == 0 {
-            continue;
-        }
-        let symbol = match (config.status_indicators, status) {
-            (crate::config::StatusIndicatorStyle::Dots, AgentStatus::Blocked) => Some("◉"),
-            (crate::config::StatusIndicatorStyle::Dots, AgentStatus::Done) => Some("●"),
-            (crate::config::StatusIndicatorStyle::Dots, _) => None,
-            _ => Some(status_icon(status, config.status_indicators)),
-        };
-        let text = symbol.map_or_else(
-            || format!("{count} {label}"),
-            |symbol| format!("{symbol} {count} {label}"),
-        );
-        let separator = if shown == 0 { "" } else { " · " };
-        let needed = display_width(separator).saturating_add(display_width(&text));
-        if area.right().saturating_sub(x) < needed {
-            omitted = true;
-            break;
-        }
-        if !separator.is_empty() {
+    if let (Some(pane_text), true) = (pane_name.as_deref(), pane_differs) {
+        let sep = " · ";
+        let sep_w = display_width(sep);
+        let pane_w = display_width(pane_text);
+        let ws_w = display_width(&workspace.label);
+        if text_budget >= pane_w.saturating_add(sep_w).saturating_add(4) {
+            let ws_budget = text_budget
+                .saturating_sub(pane_w)
+                .saturating_sub(sep_w)
+                .min(ws_w);
+            let ws_short = crate::ui::truncate_end(&workspace.label, usize::from(ws_budget));
             x = put_segment(
                 buffer,
                 x,
-                area.y,
-                area.right(),
-                separator,
+                y,
+                left_area.right(),
+                &ws_short,
+                Style::default().fg(palette.subtext0).bg(palette.panel_bg),
+            );
+            x = put_segment(
+                buffer,
+                x,
+                y,
+                left_area.right(),
+                sep,
+                Style::default().fg(palette.overlay0).bg(palette.panel_bg),
+            );
+            x = put_segment(
+                buffer,
+                x,
+                y,
+                left_area.right(),
+                pane_text,
                 Style::default()
-                    .fg(config.palette.overlay0)
-                    .bg(config.palette.panel_bg),
+                    .fg(palette.text)
+                    .bg(palette.panel_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        } else {
+            let truncated = crate::ui::truncate_end(pane_text, usize::from(text_budget));
+            x = put_segment(
+                buffer,
+                x,
+                y,
+                left_area.right(),
+                &truncated,
+                Style::default()
+                    .fg(palette.text)
+                    .bg(palette.panel_bg)
+                    .add_modifier(Modifier::BOLD),
             );
         }
-        let color = if shown == 0 {
-            match status {
-                AgentStatus::Done => config.palette.blue,
-                _ => status_color(status, &config.palette),
-            }
-        } else {
-            config.palette.overlay1
+    } else {
+        let label = match pane_name {
+            Some(name) => name,
+            None if focused_remote => format!("{badge_prefix}{}", workspace.label),
+            None => workspace.label.clone(),
         };
+        let truncated = crate::ui::truncate_end(&label, usize::from(text_budget));
         x = put_segment(
             buffer,
             x,
-            area.y,
-            area.right(),
-            &text,
+            y,
+            left_area.right(),
+            &truncated,
             Style::default()
-                .fg(color)
-                .bg(config.palette.panel_bg)
-                .add_modifier(if shown == 0 {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
+                .fg(palette.text)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
         );
-        shown += 1;
     }
-    if omitted && area.right().saturating_sub(x) >= 2 {
-        put_text(
+
+    if !tab_counter.is_empty() && left_area.right().saturating_sub(x) >= counter_width {
+        let _ = put_segment(
             buffer,
             x,
-            area.y,
-            2,
-            " …",
-            Style::default()
-                .fg(config.palette.overlay0)
-                .bg(config.palette.panel_bg),
+            y,
+            left_area.right(),
+            &tab_counter,
+            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
         );
     }
 }
 
+struct SwitcherTabLabel {
+    tab: MobileSwitcherTab,
+    label: String,
+    badge: Option<(String, Color)>,
+}
+
+fn switcher_tab_labels(
+    snapshot: &ClientShellSnapshot,
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
+    config: &ClientShellConfig,
+    available_width: u16,
+) -> Vec<SwitcherTabLabel> {
+    let agents = super::aggregate_navigation::aggregate_agent_rows(
+        endpoints,
+        active_endpoint_id,
+        config.agent_panel_sort,
+    );
+    let agent_count = agents.len();
+    let blocked_count = agents
+        .iter()
+        .filter(|row| row.agent.agent_status == crate::api::schema::AgentStatus::Blocked)
+        .count();
+    let bg_count = core_state.map_or(0, |s| s.background_terminals.len());
+    let has_update = snapshot.update_available.is_some();
+
+    let build = |compact: bool, show_counts: bool| {
+        let palette = &config.palette;
+        let tabs_name = if compact { "Tab" } else { "Tabs" };
+        let agents_name = if compact { "Agt" } else { "Agents" };
+        let spaces_name = if compact { "Spc" } else { "Spaces" };
+        let bg_name = "Bg";
+        let more_name = if compact { "···" } else { "More" };
+        vec![
+            SwitcherTabLabel {
+                tab: MobileSwitcherTab::Tabs,
+                label: tabs_name.to_owned(),
+                badge: None,
+            },
+            SwitcherTabLabel {
+                tab: MobileSwitcherTab::Agents,
+                label: agents_name.to_owned(),
+                badge: if blocked_count > 0 {
+                    Some((format!("◉{blocked_count}"), palette.red))
+                } else if show_counts && agent_count > 0 {
+                    Some((format!("·{agent_count}"), palette.overlay1))
+                } else {
+                    None
+                },
+            },
+            SwitcherTabLabel {
+                tab: MobileSwitcherTab::Spaces,
+                label: spaces_name.to_owned(),
+                badge: None,
+            },
+            SwitcherTabLabel {
+                tab: MobileSwitcherTab::Background,
+                label: bg_name.to_owned(),
+                badge: (bg_count > 0 && (show_counts || !compact))
+                    .then(|| (format!("·{bg_count}"), palette.overlay1)),
+            },
+            SwitcherTabLabel {
+                tab: MobileSwitcherTab::More,
+                label: more_name.to_owned(),
+                badge: has_update.then(|| ("●".to_owned(), palette.accent)),
+            },
+        ]
+    };
+
+    let width_of = |items: &[SwitcherTabLabel]| -> u16 {
+        items
+            .iter()
+            .map(|item| {
+                let badge_w = item.badge.as_ref().map_or(0, |(b, _)| display_width(b));
+                display_width(&item.label)
+                    .saturating_add(badge_w)
+                    .saturating_add(2)
+            })
+            .sum()
+    };
+
+    let full = build(false, true);
+    if width_of(&full) <= available_width {
+        return full;
+    }
+    let full_no_counts = build(false, false);
+    if width_of(&full_no_counts) <= available_width {
+        return full_no_counts;
+    }
+    let compact = build(true, true);
+    if width_of(&compact) <= available_width {
+        return compact;
+    }
+    build(true, false)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_mobile_switcher(
     buffer: &mut Buffer,
     area: Rect,
     snapshot: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
     config: &ClientShellConfig,
     selected_workspace_id: Option<&WorkspaceNavigationTarget>,
+    active_tab: &mut MobileSwitcherTab,
     scroll: &mut usize,
     reveal_workspace: &mut bool,
     hits: &mut ShellHitMap,
@@ -420,6 +624,10 @@ pub(super) fn render_mobile_switcher(
     Clear.render(area, buffer);
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
     hits.mobile_switch = Rect::default();
+    hits.mobile_prev_tab = Rect::default();
+    hits.mobile_next_tab = Rect::default();
+    hits.mobile_zoom = Rect::default();
+    hits.mobile_blocked = None;
     if area.height <= 2 {
         *scroll = 0;
         put_text(
@@ -434,28 +642,100 @@ pub(super) fn render_mobile_switcher(
         );
         return;
     }
-    let header_height = area.height.min(2);
-    let close_width = MOBILE_BUTTON_WIDTH.min(area.width);
-    let close = Rect::new(
-        area.right().saturating_sub(close_width),
-        area.y,
-        close_width,
-        header_height,
-    );
+
+    if snapshot.focused_workspace_id.is_none() && *active_tab == MobileSwitcherTab::Tabs {
+        *active_tab = MobileSwitcherTab::Spaces;
+    }
+
+    // 第 0 行：分段标签栏 + 最右关闭按钮
+    let close_w = CLOSE_BUTTON_WIDTH.min(area.width);
+    let close = Rect::new(area.right().saturating_sub(close_w), area.y, close_w, 1);
     hits.mobile_close = close;
+    buffer.set_style(close, Style::default().bg(palette.surface0));
     put_text(
         buffer,
-        area.x,
-        area.y,
-        close.x.saturating_sub(area.x),
-        " switch",
+        close.x.saturating_add(close.width / 2),
+        close.y,
+        1,
+        "×",
         Style::default()
             .fg(palette.text)
-            .bg(palette.panel_bg)
+            .bg(palette.surface0)
             .add_modifier(Modifier::BOLD),
     );
-    render_close_button(buffer, close, palette);
-    let rule_y = area.y + header_height;
+
+    let tabs_bar_width = close.x.saturating_sub(area.x);
+    let tab_labels = switcher_tab_labels(
+        snapshot,
+        endpoints,
+        active_endpoint_id,
+        core_state,
+        config,
+        tabs_bar_width,
+    );
+    let mut tab_x = area.x;
+    let mut active_indicator = None;
+    for item in tab_labels {
+        let badge_w = item.badge.as_ref().map_or(0, |(b, _)| display_width(b));
+        let ideal_w = display_width(&item.label)
+            .saturating_add(badge_w)
+            .saturating_add(2);
+        let remaining = close.x.saturating_sub(tab_x);
+        if remaining == 0 {
+            break;
+        }
+        let width = ideal_w.min(remaining);
+        let rect = Rect::new(tab_x, area.y, width, 1);
+        let is_active = item.tab == *active_tab;
+        let bg = if is_active {
+            palette.surface0
+        } else {
+            palette.panel_bg
+        };
+        let fg = if is_active {
+            palette.accent
+        } else {
+            palette.subtext0
+        };
+        buffer.set_style(rect, Style::default().bg(bg));
+        let mut cursor = tab_x.saturating_add(if width > 1 { 1 } else { 0 });
+        cursor = put_segment(
+            buffer,
+            cursor,
+            area.y,
+            rect.right(),
+            &item.label,
+            Style::default().fg(fg).bg(bg).add_modifier(if is_active {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        );
+        if let Some((badge, color)) = item.badge {
+            if rect.right().saturating_sub(cursor) >= display_width(&badge) {
+                let _ = put_segment(
+                    buffer,
+                    cursor,
+                    area.y,
+                    rect.right(),
+                    &badge,
+                    Style::default()
+                        .fg(color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+        }
+        if is_active {
+            active_indicator = Some((rect.x, rect.width));
+        }
+        hits.mobile_targets
+            .push((rect, ClientMobileTarget::SwitcherTab(item.tab)));
+        tab_x = rect.right();
+    }
+
+    // 第 1 行：分隔线 + 选中分段高亮指示条
+    let rule_y = area.y + 1;
     put_text(
         buffer,
         area.x,
@@ -466,24 +746,54 @@ pub(super) fn render_mobile_switcher(
             .fg(palette.surface_dim)
             .bg(palette.panel_bg),
     );
-    let viewport = Rect::new(
-        area.x,
-        rule_y.saturating_add(1),
-        area.width,
-        area.height.saturating_sub(header_height + 1),
-    );
+    if let Some((ix, iw)) = active_indicator {
+        put_text(
+            buffer,
+            ix,
+            rule_y,
+            iw,
+            &"━".repeat(usize::from(iw)),
+            Style::default().fg(palette.accent).bg(palette.panel_bg),
+        );
+    }
+
+    let show_update_footer =
+        snapshot.update_available.is_some() && area.height.saturating_sub(2) >= 3;
+    let body_height = area
+        .height
+        .saturating_sub(2)
+        .saturating_sub(u16::from(show_update_footer));
+    if show_update_footer {
+        let footer_y = area.bottom().saturating_sub(1);
+        put_text(
+            buffer,
+            area.x,
+            footer_y,
+            area.width,
+            " ● update ready",
+            Style::default()
+                .fg(palette.accent)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+
+    let viewport = Rect::new(area.x, rule_y.saturating_add(1), area.width, body_height);
     if viewport.is_empty() {
         *scroll = 0;
         return;
     }
 
-    let items = mobile_items(
+    let content_width = viewport.width.saturating_sub(1);
+    let items = mobile_items_for_tab(
+        *active_tab,
         snapshot,
         endpoints,
         active_endpoint_id,
+        core_state,
         config,
         selected_workspace_id,
-        viewport.width.saturating_sub(1),
+        content_width,
     );
     let total_rows = items
         .iter()
@@ -491,7 +801,7 @@ pub(super) fn render_mobile_switcher(
         .sum::<usize>();
     let max_scroll = total_rows.saturating_sub(usize::from(viewport.height));
     *scroll = (*scroll).min(max_scroll);
-    if *reveal_workspace {
+    if *reveal_workspace && *active_tab == MobileSwitcherTab::Spaces {
         if let Some(selected_workspace_id) = selected_workspace_id {
             let mut document_row = 0usize;
             for item in &items {
@@ -561,59 +871,20 @@ pub(super) fn render_mobile_switcher(
                     buffer,
                 );
             }
-            if let Some(target) = item.target {
+            if !item.inline_targets.is_empty() {
+                for span in item.inline_targets {
+                    let sx = content.x.saturating_add(span.offset);
+                    let sw = span.width.min(content.right().saturating_sub(sx));
+                    if sw > 0 {
+                        hits.mobile_targets
+                            .push((Rect::new(sx, y, sw, 1), span.target));
+                    }
+                }
+            } else if let Some(target) = item.target {
                 hits.mobile_targets.push((rect, target));
             }
         }
         document_row = item_end;
-    }
-}
-
-fn render_close_button(buffer: &mut Buffer, area: Rect, palette: &Palette) {
-    if area.is_empty() {
-        return;
-    }
-    buffer.set_style(area, Style::default().bg(palette.surface0));
-    for y in area.y..area.bottom() {
-        put_text(
-            buffer,
-            area.x,
-            y,
-            1,
-            "│",
-            Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.surface0),
-        );
-    }
-    let label_width = 5;
-    let label_x = area
-        .x
-        .saturating_add(1)
-        .saturating_add(area.width.saturating_sub(1 + label_width) / 2);
-    put_text(
-        buffer,
-        label_x,
-        area.y,
-        area.width.saturating_sub(1),
-        "close",
-        Style::default()
-            .fg(palette.overlay1)
-            .bg(palette.surface0)
-            .add_modifier(Modifier::BOLD),
-    );
-    if area.height > 1 {
-        put_text(
-            buffer,
-            area.x.saturating_add(area.width / 2),
-            area.y + 1,
-            1,
-            "×",
-            Style::default()
-                .fg(palette.text)
-                .bg(palette.surface0)
-                .add_modifier(Modifier::BOLD),
-        );
     }
 }
 
@@ -711,164 +982,191 @@ fn render_tab_card(
     }
 }
 
-fn mobile_items(
+#[allow(clippy::too_many_arguments)]
+fn mobile_items_for_tab(
+    active_tab: MobileSwitcherTab,
     snapshot: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
     config: &ClientShellConfig,
     selected_workspace_id: Option<&WorkspaceNavigationTarget>,
     content_width: u16,
 ) -> Vec<MobileItem> {
     let palette = &config.palette;
     let mut items = Vec::new();
-    if endpoints.len() > 1 {
-        items.push(MobileItem::section("machines", content_width, palette));
-        for endpoint in endpoints {
-            let background = palette.panel_bg;
-            let (symbol, state, color) = endpoint_status_presentation(endpoint.status, palette);
-            items.push(MobileItem::row(
-                vec![
-                    Line::from(vec![
-                        Span::styled("  ", Style::default().bg(background)),
-                        Span::styled(symbol, Style::default().fg(color).bg(background)),
-                        Span::styled(
-                            format!(" {}", endpoint.label),
-                            Style::default()
-                                .fg(palette.text)
-                                .bg(background)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        format!("    {state}"),
-                        Style::default().fg(palette.overlay0).bg(background),
-                    )),
-                ],
-                background,
-                Some(ClientMobileTarget::Machine(endpoint.endpoint_id.clone())),
-            ));
-        }
-    }
-    let agents = super::aggregate_navigation::aggregate_agent_rows(
-        endpoints,
-        active_endpoint_id,
-        config.agent_panel_sort,
-    );
-    let agent_view_label = snapshot.agent_view_label.as_deref();
-    if !agents.is_empty() || agent_view_label.is_some() {
-        let title = agent_view_label
-            .map(|label| format!("agents · {label}"))
-            .unwrap_or_else(|| "agents".to_owned());
-        items.push(MobileItem::section(&title, content_width, palette));
-        if agents.is_empty() {
-            items.push(MobileItem::row(
-                vec![Line::from(Span::styled(
-                    "  no matching agents",
-                    Style::default()
-                        .fg(palette.overlay0)
-                        .bg(palette.panel_bg)
-                        .add_modifier(Modifier::DIM),
-                ))],
-                palette.panel_bg,
-                None,
-            ));
-        }
-        for row in agents {
-            let endpoint = row.endpoint;
-            // 机器名只在多机时跟在名称后，单机省略（同 AgentCardContent::context）。
-            let machine = (endpoints.len() > 1).then_some(endpoint.label);
-            let Some(mut card) = super::agent_sidebar::agent_row(
-                endpoint.snapshot,
-                &row.agent.pane_id,
+    match active_tab {
+        MobileSwitcherTab::Tabs => {
+            build_tabs_items(
+                snapshot,
+                active_endpoint_id,
+                core_state,
                 config,
-                machine,
-            ) else {
-                continue;
-            };
-            card.focused &= endpoint.endpoint_id == active_endpoint_id;
-            let height = super::agent_sidebar::agent_row_lines(&card, SidebarCardStyle::Compact)
-                .min(u16::MAX as usize) as u16;
-            let lines = card_lines(
                 content_width,
-                height,
-                config,
-                endpoint.stale(),
-                |buffer, rect| {
-                    super::agent_sidebar::render_agent_card(
-                        buffer,
-                        rect,
-                        &card,
-                        config,
-                        SidebarCardStyle::Compact,
-                        &mut ShellHitMap::default(),
-                    );
-                },
+                &mut items,
             );
-            items.push(MobileItem::card(
-                lines,
-                palette.panel_bg,
-                ClientMobileTarget::Agent {
-                    endpoint_id: endpoint.endpoint_id.clone(),
-                    pane_id: row.agent.pane_id.clone(),
-                },
-            ));
+        }
+        MobileSwitcherTab::Agents => {
+            build_agents_items(
+                snapshot,
+                endpoints,
+                active_endpoint_id,
+                config,
+                content_width,
+                &mut items,
+            );
+        }
+        MobileSwitcherTab::Spaces => {
+            build_spaces_items(
+                endpoints,
+                active_endpoint_id,
+                config,
+                selected_workspace_id,
+                content_width,
+                &mut items,
+            );
+        }
+        MobileSwitcherTab::Background => {
+            build_background_items(core_state, config, content_width, &mut items);
+        }
+        MobileSwitcherTab::More => {
+            build_more_items(
+                snapshot,
+                endpoints,
+                core_state,
+                palette,
+                content_width,
+                &mut items,
+            );
         }
     }
 
-    items.push(MobileItem::section("spaces", content_width, palette));
-    items.push(MobileItem::action(
-        "  + new workspace",
-        ClientMobileTarget::NewWorkspace,
-        palette,
+    let mut prev: Option<MobileItemKind> = None;
+    for item in &mut items {
+        item.gap = match (item.kind, prev) {
+            (MobileItemKind::Row, _) | (_, Some(MobileItemKind::Section)) | (_, None) => 0,
+            _ => 1,
+        };
+        prev = Some(item.kind);
+    }
+    items
+}
+
+fn build_tabs_items(
+    snapshot: &ClientShellSnapshot,
+    active_endpoint_id: &ClientEndpointId,
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
+    config: &ClientShellConfig,
+    content_width: u16,
+    items: &mut Vec<MobileItem>,
+) {
+    let palette = &config.palette;
+    let (active_tab, _, _, _) = focused_tab_and_counts(snapshot);
+    let zoomed = active_tab.is_some_and(|tab| tab.zoomed);
+    let zoom_label = if zoomed { "[unzoom]" } else { "[zoom]" };
+    let new_label = "[+ new tab]";
+    let split_label = "[split]";
+    let mut spans = Vec::new();
+    let mut inline_targets = Vec::new();
+    let mut offset = 1u16;
+    spans.push(Span::styled(" ", Style::default().bg(palette.panel_bg)));
+    for (label, target, color) in [
+        (new_label, ClientMobileTarget::NewTab, palette.accent),
+        (split_label, ClientMobileTarget::SplitPane, palette.text),
+        (
+            zoom_label,
+            ClientMobileTarget::ToggleZoom,
+            if zoomed { palette.accent } else { palette.text },
+        ),
+    ] {
+        let w = display_width(label);
+        if offset > 1 {
+            spans.push(Span::styled("  ", Style::default().bg(palette.panel_bg)));
+            offset = offset.saturating_add(2);
+        }
+        spans.push(Span::styled(
+            label,
+            Style::default()
+                .fg(color)
+                .bg(palette.surface0)
+                .add_modifier(Modifier::BOLD),
+        ));
+        inline_targets.push(MobileHitSpan {
+            offset,
+            width: w,
+            target,
+        });
+        offset = offset.saturating_add(w);
+    }
+    items.push(MobileItem::inline_row(
+        Line::from(spans),
+        palette.panel_bg,
+        inline_targets,
     ));
-    for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
-        for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
-            let Some(workspace) = endpoint.snapshot.workspaces.get(entry.index) else {
-                continue;
-            };
-            let selected = selected_workspace_id.is_some_and(|target| {
-                target.matches(endpoint.endpoint_id, &workspace.workspace_id)
-            });
-            let focused = endpoint.endpoint_id == active_endpoint_id && workspace.focused;
-            let lines = card_lines(
-                content_width,
-                MOBILE_CARD_HEIGHT,
-                config,
-                endpoint.stale(),
-                |buffer, rect| {
-                    super::render::render_workspace_card(
-                        buffer,
-                        rect,
-                        workspace.agent_status,
-                        config.status_indicators,
-                        workspace,
-                        entry.indented,
-                        focused,
-                        selected,
-                        false,
-                        &config.palette,
-                        SidebarCardStyle::Compact,
-                    );
-                },
-            );
-            items.push(MobileItem::card(
-                lines,
-                palette.panel_bg,
-                ClientMobileTarget::Workspace {
-                    endpoint_id: endpoint.endpoint_id.clone(),
-                    workspace_id: workspace.workspace_id.clone(),
-                },
-            ));
+
+    if let Some(tab) = active_tab {
+        let tab_panes: Vec<&ClientShellPane> = snapshot
+            .panes
+            .iter()
+            .filter(|pane| pane.tab_id == tab.tab_id)
+            .collect();
+        if tab_panes.len() >= 2 {
+            items.push(MobileItem::section("panes", content_width, palette));
+            let focused_remote = core_state.is_some_and(|s| s.focused_remote_terminal);
+            for (idx, pane) in tab_panes.iter().enumerate() {
+                let agent = snapshot.agents.iter().find(|a| a.pane_id == pane.pane_id);
+                let status = agent
+                    .map(|a| a.agent_status)
+                    .unwrap_or(crate::api::schema::AgentStatus::Unknown);
+                let base_name = pane_base_display_name(pane, agent)
+                    .unwrap_or_else(|| format!("pane {}", idx + 1));
+                let display = if pane.focused && focused_remote {
+                    format!("{} {base_name}", crate::terminal::REMOTE_TERMINAL_BADGE)
+                } else {
+                    base_name
+                };
+                let bg = if pane.focused {
+                    palette.active_row_bg
+                } else {
+                    palette.panel_bg
+                };
+                let text_budget = usize::from(content_width.saturating_sub(5));
+                let truncated = crate::ui::truncate_end(&display, text_budget);
+                items.push(MobileItem::row(
+                    vec![Line::from(vec![
+                        Span::styled("  ", Style::default().bg(bg)),
+                        Span::styled(
+                            status_icon(status, config.status_indicators),
+                            Style::default().fg(status_color(status, palette)).bg(bg),
+                        ),
+                        Span::styled(
+                            format!(" {truncated}"),
+                            Style::default()
+                                .fg(if pane.focused {
+                                    palette.text
+                                } else {
+                                    palette.subtext0
+                                })
+                                .bg(bg)
+                                .add_modifier(if pane.focused {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ])],
+                    bg,
+                    Some(ClientMobileTarget::Pane {
+                        endpoint_id: active_endpoint_id.clone(),
+                        pane_id: pane.pane_id.clone(),
+                    }),
+                ));
+            }
         }
     }
 
     if let Some(workspace_id) = snapshot.focused_workspace_id.as_deref() {
         items.push(MobileItem::section("tabs", content_width, palette));
-        items.push(MobileItem::action(
-            "  + new tab",
-            ClientMobileTarget::NewTab,
-            palette,
-        ));
         for (index, tab) in snapshot
             .tabs
             .iter()
@@ -920,6 +1218,336 @@ fn mobile_items(
             ));
         }
     }
+}
+
+fn build_agents_items(
+    snapshot: &ClientShellSnapshot,
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    config: &ClientShellConfig,
+    content_width: u16,
+    items: &mut Vec<MobileItem>,
+) {
+    let palette = &config.palette;
+    let agents = super::aggregate_navigation::aggregate_agent_rows(
+        endpoints,
+        active_endpoint_id,
+        config.agent_panel_sort,
+    );
+    let title = snapshot
+        .agent_view_label
+        .as_deref()
+        .map(|label| format!("agents · {label}"))
+        .unwrap_or_else(|| "agents".to_owned());
+    items.push(MobileItem::section(&title, content_width, palette));
+    if agents.is_empty() {
+        items.push(MobileItem::row(
+            vec![Line::from(Span::styled(
+                "  no matching agents",
+                Style::default()
+                    .fg(palette.overlay0)
+                    .bg(palette.panel_bg)
+                    .add_modifier(Modifier::DIM),
+            ))],
+            palette.panel_bg,
+            None,
+        ));
+        return;
+    }
+    for row in agents {
+        let endpoint = row.endpoint;
+        // 机器名只在多机时跟在名称后，单机省略（同 AgentCardContent::context）。
+        let machine = (endpoints.len() > 1).then_some(endpoint.label);
+        let Some(mut card) =
+            super::agent_sidebar::agent_row(endpoint.snapshot, &row.agent.pane_id, config, machine)
+        else {
+            continue;
+        };
+        card.focused &= endpoint.endpoint_id == active_endpoint_id;
+        let height = super::agent_sidebar::agent_row_lines(&card, SidebarCardStyle::Compact)
+            .min(u16::MAX as usize) as u16;
+        let lines = card_lines(
+            content_width,
+            height,
+            config,
+            endpoint.stale(),
+            |buffer, rect| {
+                super::agent_sidebar::render_agent_card(
+                    buffer,
+                    rect,
+                    &card,
+                    config,
+                    SidebarCardStyle::Compact,
+                    &mut ShellHitMap::default(),
+                );
+            },
+        );
+        items.push(MobileItem::card(
+            lines,
+            palette.panel_bg,
+            ClientMobileTarget::Agent {
+                endpoint_id: endpoint.endpoint_id.clone(),
+                pane_id: row.agent.pane_id.clone(),
+            },
+        ));
+    }
+}
+
+fn build_spaces_items(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    config: &ClientShellConfig,
+    selected_workspace_id: Option<&WorkspaceNavigationTarget>,
+    content_width: u16,
+    items: &mut Vec<MobileItem>,
+) {
+    let palette = &config.palette;
+    items.push(MobileItem::section("spaces", content_width, palette));
+    items.push(MobileItem::action(
+        "  + new workspace",
+        ClientMobileTarget::NewWorkspace,
+        palette,
+    ));
+    for endpoint in super::aggregate_navigation::cached_endpoint_snapshots(endpoints) {
+        for entry in super::render::workspace_entries(endpoint.snapshot, &HashSet::new()) {
+            let Some(workspace) = endpoint.snapshot.workspaces.get(entry.index) else {
+                continue;
+            };
+            let selected = selected_workspace_id.is_some_and(|target| {
+                target.matches(endpoint.endpoint_id, &workspace.workspace_id)
+            });
+            let focused = endpoint.endpoint_id == active_endpoint_id && workspace.focused;
+            let lines = card_lines(
+                content_width,
+                MOBILE_CARD_HEIGHT,
+                config,
+                endpoint.stale(),
+                |buffer, rect| {
+                    super::render::render_workspace_card(
+                        buffer,
+                        rect,
+                        workspace.agent_status,
+                        config.status_indicators,
+                        workspace,
+                        entry.indented,
+                        focused,
+                        selected,
+                        false,
+                        &config.palette,
+                        SidebarCardStyle::Compact,
+                    );
+                },
+            );
+            items.push(MobileItem::card(
+                lines,
+                palette.panel_bg,
+                ClientMobileTarget::Workspace {
+                    endpoint_id: endpoint.endpoint_id.clone(),
+                    workspace_id: workspace.workspace_id.clone(),
+                },
+            ));
+        }
+    }
+}
+
+fn build_background_items(
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
+    config: &ClientShellConfig,
+    content_width: u16,
+    items: &mut Vec<MobileItem>,
+) {
+    let palette = &config.palette;
+    let terminals = core_state
+        .map(|cs| cs.background_terminals.as_slice())
+        .unwrap_or(&[]);
+    let title = format!("background ({})", terminals.len());
+    items.push(MobileItem::section(&title, content_width, palette));
+    if terminals.is_empty() {
+        items.push(MobileItem::row(
+            vec![Line::from(Span::styled(
+                "  no background terminals",
+                Style::default()
+                    .fg(palette.overlay0)
+                    .bg(palette.panel_bg)
+                    .add_modifier(Modifier::DIM),
+            ))],
+            palette.panel_bg,
+            None,
+        ));
+        return;
+    }
+
+    for term in terminals {
+        let bg = if term.peeking {
+            palette.active_row_bg
+        } else {
+            palette.panel_bg
+        };
+        let display = match &term.machine {
+            Some(machine) => format!(
+                "{} {machine}/{}",
+                crate::terminal::REMOTE_TERMINAL_BADGE,
+                term.label
+            ),
+            None => term.label.clone(),
+        };
+        let peek_text = if term.peeking { "[hide]" } else { "[peek]" };
+        let keep_text = "[keep]";
+        let icon_str = status_icon(term.status, config.status_indicators);
+        let prefix_w = 1u16
+            .saturating_add(display_width(icon_str))
+            .saturating_add(1);
+        let peek_w = display_width(peek_text);
+        let keep_w = display_width(keep_text);
+        let right_actions_w = peek_w.saturating_add(1).saturating_add(keep_w);
+        let label_budget = content_width
+            .saturating_sub(prefix_w)
+            .saturating_sub(1)
+            .saturating_sub(right_actions_w)
+            .saturating_sub(1);
+        let truncated = crate::ui::truncate_end(&display, usize::from(label_budget));
+        let truncated_w = display_width(&truncated);
+        let pad_w = label_budget.saturating_sub(truncated_w).saturating_add(1);
+
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                icon_str,
+                Style::default()
+                    .fg(status_color(term.status, palette))
+                    .bg(bg),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                truncated,
+                Style::default()
+                    .fg(if term.peeking {
+                        palette.text
+                    } else {
+                        palette.subtext0
+                    })
+                    .bg(bg),
+            ),
+            Span::styled(" ".repeat(usize::from(pad_w)), Style::default().bg(bg)),
+            Span::styled(
+                peek_text,
+                Style::default()
+                    .fg(if term.peeking {
+                        palette.accent
+                    } else {
+                        palette.overlay1
+                    })
+                    .bg(palette.surface0),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                keep_text,
+                Style::default().fg(palette.text).bg(palette.surface0),
+            ),
+        ]);
+
+        let actions_start = prefix_w.saturating_add(truncated_w).saturating_add(pad_w);
+        let keep_start = actions_start.saturating_add(peek_w).saturating_add(1);
+        let inline_targets = vec![
+            MobileHitSpan {
+                offset: 0,
+                width: actions_start,
+                target: ClientMobileTarget::CoreBackgroundPeek {
+                    address: term.address.clone(),
+                },
+            },
+            MobileHitSpan {
+                offset: actions_start,
+                width: peek_w,
+                target: ClientMobileTarget::CoreBackgroundPeek {
+                    address: term.address.clone(),
+                },
+            },
+            MobileHitSpan {
+                offset: keep_start,
+                width: keep_w,
+                target: ClientMobileTarget::CoreBackgroundKeep {
+                    address: term.address.clone(),
+                },
+            },
+        ];
+        items.push(MobileItem::inline_row(line, bg, inline_targets));
+    }
+}
+
+fn build_more_items(
+    snapshot: &ClientShellSnapshot,
+    endpoints: &[ClientShellEndpoint],
+    core_state: Option<&crate::protocol::endpoint::EndpointCoreState>,
+    palette: &Palette,
+    content_width: u16,
+    items: &mut Vec<MobileItem>,
+) {
+    if endpoints.len() > 1 {
+        items.push(MobileItem::section("machines", content_width, palette));
+        for endpoint in endpoints {
+            let background = palette.panel_bg;
+            let (symbol, state, color) = endpoint_status_presentation(endpoint.status, palette);
+            items.push(MobileItem::row(
+                vec![
+                    Line::from(vec![
+                        Span::styled("  ", Style::default().bg(background)),
+                        Span::styled(symbol, Style::default().fg(color).bg(background)),
+                        Span::styled(
+                            format!(" {}", endpoint.label),
+                            Style::default()
+                                .fg(palette.text)
+                                .bg(background)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("    {state}"),
+                        Style::default().fg(palette.overlay0).bg(background),
+                    )),
+                ],
+                background,
+                Some(ClientMobileTarget::Machine(endpoint.endpoint_id.clone())),
+            ));
+        }
+    }
+
+    if let Some(core_machines) = core_state
+        .map(|s| s.machines.as_slice())
+        .filter(|m| !m.is_empty())
+    {
+        items.push(MobileItem::section("herdr-core", content_width, palette));
+        for machine in core_machines {
+            let connected = machine.is_connected();
+            let (symbol, state, color) = if connected {
+                ("●", "connected", palette.green)
+            } else {
+                ("○", machine.state.as_str(), palette.overlay0)
+            };
+            items.push(MobileItem::row(
+                vec![Line::from(vec![
+                    Span::styled("  ", Style::default().bg(palette.panel_bg)),
+                    Span::styled(symbol, Style::default().fg(color).bg(palette.panel_bg)),
+                    Span::styled(
+                        format!(" {} ", machine.name),
+                        Style::default()
+                            .fg(palette.text)
+                            .bg(palette.panel_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        state.to_owned(),
+                        Style::default().fg(palette.overlay0).bg(palette.panel_bg),
+                    ),
+                ])],
+                palette.panel_bg,
+                Some(ClientMobileTarget::CoreMachine {
+                    machine: machine.name.clone(),
+                    connected,
+                }),
+            ));
+        }
+    }
 
     items.push(MobileItem::section("menu", content_width, palette));
     for (index, (label, _)) in super::global_menu::global_menu_items(snapshot)
@@ -935,20 +1563,40 @@ fn mobile_items(
             Some(ClientMobileTarget::Menu(index)),
         ));
     }
-
-    // 间距节奏：卡片之间与分区之前留一行，动作/菜单词条紧贴分区。
-    let mut prev: Option<MobileItemKind> = None;
-    for item in &mut items {
-        item.gap = match (item.kind, prev) {
-            (MobileItemKind::Row, _) | (_, Some(MobileItemKind::Section)) | (_, None) => 0,
-            _ => 1,
-        };
-        prev = Some(item.kind);
-    }
-    items
 }
 
 impl ClientShellState {
+    fn step_mobile_tab(&mut self, delta: isize, outcome: &mut ClientShellInput) {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        let Some(ws_id) = snapshot.focused_workspace_id.as_deref() else {
+            return;
+        };
+        let tabs: Vec<&ClientShellTab> = snapshot
+            .tabs
+            .iter()
+            .filter(|tab| tab.workspace_id == ws_id)
+            .collect();
+        if tabs.len() < 2 {
+            return;
+        }
+        let current = snapshot
+            .focused_tab_id
+            .as_deref()
+            .and_then(|id| tabs.iter().position(|t| t.tab_id == id))
+            .or_else(|| tabs.iter().position(|t| t.focused))
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        let tab_id = tabs[next].tab_id.clone();
+        self.focus_or_activate(
+            self.active_endpoint_id.clone(),
+            ClientEndpointFocusTarget::Tab(tab_id),
+            outcome,
+        );
+        outcome.repaint = true;
+    }
+
     pub(super) fn handle_mobile_mouse(
         &mut self,
         mouse: crossterm::event::MouseEvent,
@@ -967,15 +1615,50 @@ impl ClientShellState {
                 self.mode,
                 ClientShellMode::Terminal | ClientShellMode::Resize
             ) && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && super::contains(self.hits.mobile_switch, point)
             {
-                self.mobile_switcher_scroll = 0;
-                self.reveal_mobile_workspace = false;
-                self.pending_workspace_highlight = None;
-                self.mode = ClientShellMode::Navigate;
-                self.navigate_workspace_id = self.focused_navigation_target();
-                outcome.repaint = true;
-                return true;
+                if let Some((rect, endpoint_id, pane_id)) = self.hits.mobile_blocked.clone() {
+                    if super::contains(rect, point) {
+                        self.focus_or_activate(
+                            endpoint_id,
+                            ClientEndpointFocusTarget::Pane(pane_id),
+                            outcome,
+                        );
+                        outcome.repaint = true;
+                        return true;
+                    }
+                }
+                if super::contains(self.hits.mobile_prev_tab, point) {
+                    self.step_mobile_tab(-1, outcome);
+                    return true;
+                }
+                if super::contains(self.hits.mobile_next_tab, point) {
+                    self.step_mobile_tab(1, outcome);
+                    return true;
+                }
+                if super::contains(self.hits.mobile_zoom, point) {
+                    self.record_binding(
+                        crate::input::KeybindMatch::Action(crate::input::KeybindAction::Zoom),
+                        outcome,
+                    );
+                    outcome.repaint = true;
+                    return true;
+                }
+                if super::contains(self.hits.mobile_switch, point) {
+                    self.mobile_switcher_scroll = 0;
+                    self.reveal_mobile_workspace = false;
+                    self.pending_workspace_highlight = None;
+                    if self
+                        .snapshot
+                        .as_deref()
+                        .is_none_or(|s| s.focused_workspace_id.is_none())
+                    {
+                        self.mobile_switcher_tab = MobileSwitcherTab::Spaces;
+                    }
+                    self.mode = ClientShellMode::Navigate;
+                    self.navigate_workspace_id = self.focused_navigation_target();
+                    outcome.repaint = true;
+                    return true;
+                }
             }
             return false;
         }
@@ -1011,6 +1694,11 @@ impl ClientShellState {
             .find(|(rect, _)| super::contains(*rect, point))
             .map(|(_, target)| target.clone());
         match target {
+            Some(ClientMobileTarget::SwitcherTab(tab)) => {
+                self.mobile_switcher_tab = tab;
+                self.mobile_switcher_scroll = 0;
+                self.reveal_mobile_workspace = false;
+            }
             Some(ClientMobileTarget::Machine(endpoint_id)) => {
                 if endpoint_id == self.active_endpoint_id {
                     self.mode = ClientShellMode::Terminal;
@@ -1022,6 +1710,38 @@ impl ClientShellState {
                     self.mode = ClientShellMode::Terminal;
                     self.navigate_workspace_id = None;
                 }
+            }
+            Some(ClientMobileTarget::CoreMachine { machine, connected }) => {
+                let action = if connected {
+                    crate::protocol::endpoint::EndpointCoreAction::OpenOnMachine { machine }
+                } else {
+                    crate::protocol::endpoint::EndpointCoreAction::ConnectMachine { machine }
+                };
+                if let Ok(msg) = crate::protocol::endpoint::core_action_message(&action) {
+                    outcome.requests.push(msg);
+                }
+                self.mode = ClientShellMode::Terminal;
+                self.navigate_workspace_id = None;
+            }
+            Some(ClientMobileTarget::CoreBackgroundPeek { address }) => {
+                let action =
+                    crate::protocol::endpoint::EndpointCoreAction::PeekTerminal { address };
+                if let Ok(msg) = crate::protocol::endpoint::core_action_message(&action) {
+                    outcome.requests.push(msg);
+                }
+                self.mode = ClientShellMode::Terminal;
+                self.navigate_workspace_id = None;
+            }
+            Some(ClientMobileTarget::CoreBackgroundKeep { address }) => {
+                let action = crate::protocol::endpoint::EndpointCoreAction::KeepTerminal {
+                    address,
+                    place: "tab".to_owned(),
+                };
+                if let Ok(msg) = crate::protocol::endpoint::core_action_message(&action) {
+                    outcome.requests.push(msg);
+                }
+                self.mode = ClientShellMode::Terminal;
+                self.navigate_workspace_id = None;
             }
             Some(ClientMobileTarget::NewWorkspace) => {
                 self.mobile_switcher_suspended = true;
@@ -1056,6 +1776,19 @@ impl ClientShellState {
                     self.navigate_workspace_id = None;
                 }
             }
+            Some(ClientMobileTarget::Pane {
+                endpoint_id,
+                pane_id,
+            }) => {
+                if self.focus_or_activate(
+                    endpoint_id,
+                    ClientEndpointFocusTarget::Pane(pane_id),
+                    outcome,
+                ) {
+                    self.mode = ClientShellMode::Terminal;
+                    self.navigate_workspace_id = None;
+                }
+            }
             Some(ClientMobileTarget::Tab {
                 endpoint_id,
                 tab_id,
@@ -1073,6 +1806,22 @@ impl ClientShellState {
                 self.mobile_switcher_suspended = true;
                 self.record_binding(
                     crate::input::KeybindMatch::Action(crate::input::KeybindAction::NewTab),
+                    outcome,
+                );
+            }
+            Some(ClientMobileTarget::SplitPane) => {
+                self.mode = ClientShellMode::Terminal;
+                self.navigate_workspace_id = None;
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(crate::input::KeybindAction::SplitVertical),
+                    outcome,
+                );
+            }
+            Some(ClientMobileTarget::ToggleZoom) => {
+                self.mode = ClientShellMode::Terminal;
+                self.navigate_workspace_id = None;
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(crate::input::KeybindAction::Zoom),
                     outcome,
                 );
             }

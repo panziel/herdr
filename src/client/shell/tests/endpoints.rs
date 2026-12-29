@@ -2725,6 +2725,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
         .expect("remote snapshot")
         .agents = vec![agent("remote agent", AgentStatus::Working, 2)];
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Agents;
     state.compose(44, 30).expect("mobile switcher");
     let remote_agent = state
         .hits
@@ -2759,6 +2760,7 @@ fn mobile_foreign_agent_and_workspace_targets_activate_their_endpoint() {
     ));
 
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
     state.compose(44, 30).expect("mobile switcher");
     let remote_workspace = state
         .hits
@@ -2848,6 +2850,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
 
     state.overlay = None;
     state.mode = ClientShellMode::Navigate;
+    state.mobile_switcher_tab = MobileSwitcherTab::Spaces;
     let frame = state.compose(44, 30).expect("offline mobile switcher");
     let mobile_target = state
         .hits

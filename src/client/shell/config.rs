@@ -426,7 +426,7 @@ impl ClientShellConfig {
         sidebar_width: u16,
     ) -> ClientShellLayout {
         if cols <= self.mobile_width_threshold {
-            let header_height = rows.min(2);
+            let header_height = rows.min(1);
             return ClientShellLayout {
                 sidebar: Rect::default(),
                 tab_bar: Rect::default(),

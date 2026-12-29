@@ -159,6 +159,9 @@ impl ClientShellState {
         }
         self.navigate_workspace_id = Some(target);
         self.reveal_mobile_workspace = mobile;
+        if mobile {
+            self.mobile_switcher_tab = MobileSwitcherTab::Spaces;
+        }
         self.reveal_navigation_workspace =
             !mobile || self.snapshot.is_none() || self.pane_surface.is_none();
     }

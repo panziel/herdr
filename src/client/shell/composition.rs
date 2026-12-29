@@ -671,16 +671,28 @@ impl ClientShellState {
         {
             let mut composed = frame.to_ratatui_buffer()?;
             occlusion.cover(composed.area);
+            let core_state = self
+                .core_state
+                .as_ref()
+                .filter(|(ep, gen, _)| {
+                    ep == &self.active_endpoint_id
+                        && self
+                            .active_snapshot_generation
+                            .is_none_or(|snap_gen| snap_gen == *gen)
+                })
+                .map(|(_, _, state)| state);
             super::mobile::render_mobile_switcher(
                 &mut composed,
                 Rect::new(0, 0, cols, rows),
                 snapshot,
                 &self.endpoints,
                 &self.active_endpoint_id,
+                core_state,
                 &self.config,
                 self.navigate_workspace_id
                     .as_ref()
                     .filter(|_| valid_navigation_target),
+                &mut self.mobile_switcher_tab,
                 &mut self.mobile_switcher_scroll,
                 &mut self.reveal_mobile_workspace,
                 &mut self.hits,
