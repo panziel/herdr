@@ -703,7 +703,7 @@ impl ClientShellState {
                     Rect::new(0, 0, cols, rows),
                     label,
                     *status,
-                    2,
+                    3,
                     &self.config.palette,
                 );
             }

@@ -10,8 +10,6 @@ use super::render::{display_width, put_segment, put_text};
 use super::*;
 use crate::protocol::{ClientShellAgent, ClientShellPane};
 
-const CLOSE_BUTTON_WIDTH: u16 = 3;
-/// 圆角卡片高度（上下边框 + 一行内容）。
 const MOBILE_CARD_HEIGHT: u16 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,108 +247,161 @@ pub(super) fn render_mobile_header(
     }
     let palette = &config.palette;
     let y = area.y;
+    let height = area.height;
     buffer.set_style(area, Style::default().bg(palette.panel_bg));
+    // 整块 2 行顶栏兜底打开抽屉，右侧快捷按钮在 handle_mobile_mouse 中优先拦截。
+    hits.mobile_switch = area;
 
     let (active_tab, active_tab_idx, tab_count, pane_count) = focused_tab_and_counts(snapshot);
     let show_zoom = active_tab.is_some_and(|tab| tab.zoomed || pane_count >= 2);
     let show_tab_nav = tab_count >= 2;
     let (blocked_count, first_blocked) = blocked_agent_summary(endpoints);
-    let mut right = area.right();
 
-    // 右侧按优先级从右向左分配快捷热区：zoom -> prev/next tab -> blocked 跳转。
-    if show_zoom && right.saturating_sub(area.x) >= 12 {
+    let btn_row = if height > 1 { y + 1 } else { y };
+    let mut row1_right = area.right().saturating_sub(1);
+    let mut row0_right = area.right().saturating_sub(1);
+
+    let tab_counter = if height > 1 && tab_count >= 2 {
+        format!("{}/{}", active_tab_idx + 1, tab_count)
+    } else {
+        String::new()
+    };
+    if !tab_counter.is_empty() {
+        let cw = display_width(&tab_counter);
+        let cx = row0_right.saturating_sub(cw);
+        put_text(
+            buffer,
+            cx,
+            y,
+            cw,
+            &tab_counter,
+            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+        );
+        row0_right = cx.saturating_sub(1);
+    }
+
+    let mut zoom_raw: Option<Rect> = None;
+    let mut next_raw: Option<Rect> = None;
+    let mut prev_raw: Option<Rect> = None;
+
+    // 第 1 行右侧（或单行降级时第 0 行右侧）放置与 pane 边框同款的方括号大按钮。
+    if show_zoom && row1_right.saturating_sub(area.x) >= 12 {
         let zoomed = active_tab.is_some_and(|tab| tab.zoomed);
-        let (label, fg) = if zoomed {
-            (" ⤡ ", palette.accent)
+        let (label, fg) = if area.width < 36 {
+            if zoomed {
+                ("[↙]", palette.accent)
+            } else {
+                ("[↗]", palette.text)
+            }
+        } else if zoomed {
+            (" [↙] ", palette.accent)
         } else {
-            (" ⤢ ", palette.overlay1)
+            (" [↗] ", palette.text)
         };
-        let width = display_width(label);
-        let rect = Rect::new(right.saturating_sub(width), y, width, 1);
+        let w = display_width(label);
+        let rect = Rect::new(row1_right.saturating_sub(w), btn_row, w, 1);
         buffer.set_style(rect, Style::default().bg(palette.surface0));
         put_text(
             buffer,
             rect.x,
-            y,
-            rect.width,
+            btn_row,
+            w,
             label,
             Style::default()
                 .fg(fg)
                 .bg(palette.surface0)
-                .add_modifier(if zoomed {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
+                .add_modifier(Modifier::BOLD),
         );
-        hits.mobile_zoom = rect;
-        right = rect.x;
+        zoom_raw = Some(rect);
+        row1_right = rect.x.saturating_sub(1);
     }
 
-    if show_tab_nav && right.saturating_sub(area.x) >= 14 {
-        let (prev_label, next_label) = if area.width < 40 {
-            ("‹ ", " ›")
-        } else {
-            (" ‹ ", " › ")
-        };
-        let next_w = display_width(next_label);
-        let next_rect = Rect::new(right.saturating_sub(next_w), y, next_w, 1);
-        buffer.set_style(next_rect, Style::default().bg(palette.surface0));
+    if show_tab_nav && row1_right.saturating_sub(area.x) >= 14 {
+        let next_label = "[›]";
+        let prev_label = "[‹]";
+        let nw = display_width(next_label);
+        let nr = Rect::new(row1_right.saturating_sub(nw), btn_row, nw, 1);
+        buffer.set_style(nr, Style::default().bg(palette.surface0));
         put_text(
             buffer,
-            next_rect.x,
-            y,
-            next_rect.width,
+            nr.x,
+            btn_row,
+            nw,
             next_label,
-            Style::default().fg(palette.text).bg(palette.surface0),
+            Style::default()
+                .fg(palette.text)
+                .bg(palette.surface0)
+                .add_modifier(Modifier::BOLD),
         );
-        hits.mobile_next_tab = next_rect;
-        right = next_rect.x;
+        next_raw = Some(nr);
+        row1_right = nr.x.saturating_sub(1);
 
-        let prev_w = display_width(prev_label);
-        let prev_rect = Rect::new(right.saturating_sub(prev_w), y, prev_w, 1);
-        buffer.set_style(prev_rect, Style::default().bg(palette.surface0));
+        let pw = display_width(prev_label);
+        let pr = Rect::new(row1_right.saturating_sub(pw), btn_row, pw, 1);
+        buffer.set_style(pr, Style::default().bg(palette.surface0));
         put_text(
             buffer,
-            prev_rect.x,
-            y,
-            prev_rect.width,
+            pr.x,
+            btn_row,
+            pw,
             prev_label,
-            Style::default().fg(palette.text).bg(palette.surface0),
+            Style::default()
+                .fg(palette.text)
+                .bg(palette.surface0)
+                .add_modifier(Modifier::BOLD),
         );
-        hits.mobile_prev_tab = prev_rect;
-        right = prev_rect.x;
+        prev_raw = Some(pr);
+        row1_right = pr.x.saturating_sub(1);
     }
 
+    // 第 0 行右侧（单行降级时紧跟第 0 行按钮左侧）放置 [◉N] blocked 直跳按钮。
+    let blocked_target_right = if height > 1 { row0_right } else { row1_right };
     if blocked_count > 0 {
         if let Some((endpoint_id, pane_id)) = first_blocked {
-            let badge = format!(" ◉{blocked_count} ");
-            let width = display_width(&badge);
-            if right.saturating_sub(area.x) >= width.saturating_add(8) {
-                let rect = Rect::new(right.saturating_sub(width), y, width, 1);
-                buffer.set_style(rect, Style::default().bg(palette.panel_bg));
+            let badge = format!("[◉{blocked_count}]");
+            let bw = display_width(&badge);
+            if blocked_target_right.saturating_sub(area.x) >= bw.saturating_add(8) {
+                let bx = blocked_target_right.saturating_sub(bw);
+                let rect = Rect::new(bx, y, bw, 1);
+                buffer.set_style(rect, Style::default().bg(palette.surface0));
                 put_text(
                     buffer,
-                    rect.x,
+                    bx,
                     y,
-                    rect.width,
+                    bw,
                     &badge,
                     Style::default()
                         .fg(palette.red)
-                        .bg(palette.panel_bg)
+                        .bg(palette.surface0)
                         .add_modifier(Modifier::BOLD),
                 );
                 hits.mobile_blocked = Some((rect, endpoint_id, pane_id));
-                right = rect.x;
+                if height > 1 {
+                    row0_right = bx.saturating_sub(1);
+                } else {
+                    row1_right = bx.saturating_sub(1);
+                }
             }
         }
     }
 
-    let left_width = right.saturating_sub(area.x);
-    let left_area = Rect::new(area.x, y, left_width, 1);
-    hits.mobile_switch = left_area;
-    if left_area.is_empty() {
-        return;
+    // 不与第 0 行右侧元素重叠的下排按钮，纵向热区向上扩展至 2 行高，方便手指点击。
+    let mut expand_if_clear = |raw: Rect| -> Rect {
+        if height > 1 && raw.right() <= row0_right.saturating_add(1) {
+            row0_right = row0_right.min(raw.x.saturating_sub(1));
+            Rect::new(raw.x, y, raw.width, height)
+        } else {
+            raw
+        }
+    };
+    if let Some(raw) = zoom_raw {
+        hits.mobile_zoom = expand_if_clear(raw);
+    }
+    if let Some(raw) = next_raw {
+        hits.mobile_next_tab = expand_if_clear(raw);
+    }
+    if let Some(raw) = prev_raw {
+        hits.mobile_prev_tab = expand_if_clear(raw);
     }
 
     let Some(workspace) = snapshot.focused_workspace_id.as_deref().and_then(|id| {
@@ -361,10 +412,10 @@ pub(super) fn render_mobile_header(
     }) else {
         put_text(
             buffer,
-            left_area.x,
+            area.x,
             y,
-            left_area.width,
-            " ☰ no workspace",
+            row0_right.saturating_sub(area.x),
+            " ▸ no workspace",
             Style::default()
                 .fg(palette.text)
                 .bg(palette.panel_bg)
@@ -381,126 +432,103 @@ pub(super) fn render_mobile_header(
         .map(|a| a.agent_status)
         .unwrap_or(workspace.agent_status);
 
-    let mut x = left_area.x;
-    x = put_segment(
-        buffer,
-        x,
-        y,
-        left_area.right(),
-        " ☰ ",
-        Style::default()
-            .fg(palette.overlay1)
-            .bg(palette.panel_bg)
-            .add_modifier(Modifier::BOLD),
-    );
-    let icon = format!("{} ", status_icon(focused_status, config.status_indicators));
-    x = put_segment(
-        buffer,
-        x,
-        y,
-        left_area.right(),
-        &icon,
-        Style::default()
-            .fg(status_color(focused_status, palette))
-            .bg(palette.panel_bg),
-    );
-
-    let tab_counter = if tab_count >= 2 {
-        format!(" {}/{}", active_tab_idx + 1, tab_count)
-    } else {
-        String::new()
-    };
-    let counter_width = display_width(&tab_counter);
-    let avail = left_area.right().saturating_sub(x);
-    let text_budget = avail.saturating_sub(counter_width).saturating_sub(1);
-
     let pane_name = focused_pane_display_name(snapshot, focused_remote);
     let badge_prefix = format!("{} ", crate::terminal::REMOTE_TERMINAL_BADGE);
-    let base_pane_name = pane_name
-        .as_deref()
-        .map(|s| s.strip_prefix(&badge_prefix).unwrap_or(s));
-    let pane_differs = base_pane_name.is_some_and(|name| name != workspace.label);
+    let fallback_pane_name = match pane_name {
+        Some(name) => name,
+        None if focused_remote => format!("{badge_prefix}{}", workspace.label),
+        None => workspace.label.clone(),
+    };
 
-    if let (Some(pane_text), true) = (pane_name.as_deref(), pane_differs) {
-        let sep = " · ";
-        let sep_w = display_width(sep);
-        let pane_w = display_width(pane_text);
-        let ws_w = display_width(&workspace.label);
-        if text_budget >= pane_w.saturating_add(sep_w).saturating_add(4) {
-            let ws_budget = text_budget
-                .saturating_sub(pane_w)
-                .saturating_sub(sep_w)
-                .min(ws_w);
-            let ws_short = crate::ui::truncate_end(&workspace.label, usize::from(ws_budget));
-            x = put_segment(
-                buffer,
-                x,
-                y,
-                left_area.right(),
-                &ws_short,
-                Style::default().fg(palette.subtext0).bg(palette.panel_bg),
-            );
-            x = put_segment(
-                buffer,
-                x,
-                y,
-                left_area.right(),
-                sep,
-                Style::default().fg(palette.overlay0).bg(palette.panel_bg),
-            );
-            x = put_segment(
-                buffer,
-                x,
-                y,
-                left_area.right(),
-                pane_text,
-                Style::default()
-                    .fg(palette.text)
-                    .bg(palette.panel_bg)
-                    .add_modifier(Modifier::BOLD),
-            );
-        } else {
-            let truncated = crate::ui::truncate_end(pane_text, usize::from(text_budget));
-            x = put_segment(
-                buffer,
-                x,
-                y,
-                left_area.right(),
-                &truncated,
-                Style::default()
-                    .fg(palette.text)
-                    .bg(palette.panel_bg)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
-    } else {
-        let label = match pane_name {
-            Some(name) => name,
-            None if focused_remote => format!("{badge_prefix}{}", workspace.label),
-            None => workspace.label.clone(),
-        };
-        let truncated = crate::ui::truncate_end(&label, usize::from(text_budget));
-        x = put_segment(
+    if height > 1 {
+        // 第 0 行：▸ 空间名
+        let x0 = put_segment(
             buffer,
-            x,
+            area.x,
             y,
-            left_area.right(),
-            &truncated,
+            row0_right,
+            " ▸ ",
+            Style::default()
+                .fg(palette.overlay1)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        let ws_budget = row0_right.saturating_sub(x0);
+        let ws_text = crate::ui::truncate_end(&workspace.label, usize::from(ws_budget));
+        let _ = put_segment(
+            buffer,
+            x0,
+            y,
+            row0_right,
+            &ws_text,
+            Style::default().fg(palette.subtext0).bg(palette.panel_bg),
+        );
+
+        // 第 1 行：状态点 + 聚焦 pane 名（远端带 🌐）
+        let row2 = y + 1;
+        let icon = format!(
+            " {} ",
+            status_icon(focused_status, config.status_indicators)
+        );
+        let x1 = put_segment(
+            buffer,
+            area.x,
+            row2,
+            row1_right,
+            &icon,
+            Style::default()
+                .fg(status_color(focused_status, palette))
+                .bg(palette.panel_bg),
+        );
+        let pane_budget = row1_right.saturating_sub(x1);
+        let pane_text = crate::ui::truncate_end(&fallback_pane_name, usize::from(pane_budget));
+        let _ = put_segment(
+            buffer,
+            x1,
+            row2,
+            row1_right,
+            &pane_text,
             Style::default()
                 .fg(palette.text)
                 .bg(palette.panel_bg)
                 .add_modifier(Modifier::BOLD),
         );
-    }
-
-    if !tab_counter.is_empty() && left_area.right().saturating_sub(x) >= counter_width {
+    } else {
+        // 极矮单行降级
+        let mut x = put_segment(
+            buffer,
+            area.x,
+            y,
+            row1_right,
+            " ▸ ",
+            Style::default()
+                .fg(palette.overlay1)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        let icon = format!("{} ", status_icon(focused_status, config.status_indicators));
+        x = put_segment(
+            buffer,
+            x,
+            y,
+            row1_right,
+            &icon,
+            Style::default()
+                .fg(status_color(focused_status, palette))
+                .bg(palette.panel_bg),
+        );
+        let pane_budget = row1_right.saturating_sub(x);
+        let pane_text = crate::ui::truncate_end(&fallback_pane_name, usize::from(pane_budget));
         let _ = put_segment(
             buffer,
             x,
             y,
-            left_area.right(),
-            &tab_counter,
-            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+            row1_right,
+            &pane_text,
+            Style::default()
+                .fg(palette.text)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD),
         );
     }
 }
@@ -591,10 +619,6 @@ fn switcher_tab_labels(
     if width_of(&full) <= available_width {
         return full;
     }
-    let full_no_counts = build(false, false);
-    if width_of(&full_no_counts) <= available_width {
-        return full_no_counts;
-    }
     let compact = build(true, true);
     if width_of(&compact) <= available_width {
         return compact;
@@ -628,7 +652,7 @@ pub(super) fn render_mobile_switcher(
     hits.mobile_next_tab = Rect::default();
     hits.mobile_zoom = Rect::default();
     hits.mobile_blocked = None;
-    if area.height <= 2 {
+    if area.height <= 3 {
         *scroll = 0;
         put_text(
             buffer,
@@ -647,45 +671,94 @@ pub(super) fn render_mobile_switcher(
         *active_tab = MobileSwitcherTab::Spaces;
     }
 
-    // 第 0 行：分段标签栏 + 最右关闭按钮
-    let close_w = CLOSE_BUTTON_WIDTH.min(area.width);
-    let close = Rect::new(area.right().saturating_sub(close_w), area.y, close_w, 1);
+    // 第 0 行：上下文标题 + 右侧关闭按钮（避免高频分段标签紧贴手机顶部状态栏）。
+    let header_height = 2u16;
+    let close_label = if area.width < 38 {
+        "[×]"
+    } else {
+        "[× close]"
+    };
+    let close_w = display_width(close_label).min(area.width);
+    let close_x = area
+        .right()
+        .saturating_sub(close_w)
+        .saturating_sub(u16::from(area.width > close_w));
+    let close = Rect::new(close_x, area.y, close_w, 1);
     hits.mobile_close = close;
     buffer.set_style(close, Style::default().bg(palette.surface0));
     put_text(
         buffer,
-        close.x.saturating_add(close.width / 2),
+        close.x,
         close.y,
-        1,
-        "×",
+        close.width,
+        close_label,
         Style::default()
             .fg(palette.text)
             .bg(palette.surface0)
             .add_modifier(Modifier::BOLD),
     );
 
-    let tabs_bar_width = close.x.saturating_sub(area.x);
+    let title_budget = close.x.saturating_sub(area.x).saturating_sub(1);
+    let ws_title = snapshot
+        .focused_workspace_id
+        .as_deref()
+        .and_then(|id| {
+            snapshot
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.workspace_id == id)
+        })
+        .map(|ws| ws.label.as_str())
+        .unwrap_or("switch");
+    let tx = put_segment(
+        buffer,
+        area.x,
+        area.y,
+        title_budget,
+        " ▸ ",
+        Style::default()
+            .fg(palette.overlay1)
+            .bg(palette.panel_bg)
+            .add_modifier(Modifier::BOLD),
+    );
+    let truncated_title =
+        crate::ui::truncate_end(ws_title, usize::from(title_budget.saturating_sub(tx)));
+    let _ = put_segment(
+        buffer,
+        tx,
+        area.y,
+        title_budget,
+        &truncated_title,
+        Style::default()
+            .fg(palette.subtext0)
+            .bg(palette.panel_bg)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    // 第 1 行：分段标签栏（点击热区向下覆盖第 2 行分隔线，共 2 行高）。
+    let tabs_y = area.y + 1;
     let tab_labels = switcher_tab_labels(
         snapshot,
         endpoints,
         active_endpoint_id,
         core_state,
         config,
-        tabs_bar_width,
+        area.width.saturating_sub(2),
     );
-    let mut tab_x = area.x;
+    let mut tab_x = area.x.saturating_add(u16::from(area.width > 2));
     let mut active_indicator = None;
     for item in tab_labels {
         let badge_w = item.badge.as_ref().map_or(0, |(b, _)| display_width(b));
         let ideal_w = display_width(&item.label)
             .saturating_add(badge_w)
             .saturating_add(2);
-        let remaining = close.x.saturating_sub(tab_x);
+        let remaining = area.right().saturating_sub(tab_x);
         if remaining == 0 {
             break;
         }
         let width = ideal_w.min(remaining);
-        let rect = Rect::new(tab_x, area.y, width, 1);
+        let rect = Rect::new(tab_x, tabs_y, width, 1);
+        let hit_rect = Rect::new(tab_x, tabs_y, width, 2);
         let is_active = item.tab == *active_tab;
         let bg = if is_active {
             palette.surface0
@@ -702,7 +775,7 @@ pub(super) fn render_mobile_switcher(
         cursor = put_segment(
             buffer,
             cursor,
-            area.y,
+            tabs_y,
             rect.right(),
             &item.label,
             Style::default().fg(fg).bg(bg).add_modifier(if is_active {
@@ -716,7 +789,7 @@ pub(super) fn render_mobile_switcher(
                 let _ = put_segment(
                     buffer,
                     cursor,
-                    area.y,
+                    tabs_y,
                     rect.right(),
                     &badge,
                     Style::default()
@@ -730,12 +803,12 @@ pub(super) fn render_mobile_switcher(
             active_indicator = Some((rect.x, rect.width));
         }
         hits.mobile_targets
-            .push((rect, ClientMobileTarget::SwitcherTab(item.tab)));
+            .push((hit_rect, ClientMobileTarget::SwitcherTab(item.tab)));
         tab_x = rect.right();
     }
 
-    // 第 1 行：分隔线 + 选中分段高亮指示条
-    let rule_y = area.y + 1;
+    // 第 2 行：分隔线 + 选中分段高亮指示条
+    let rule_y = area.y + header_height;
     put_text(
         buffer,
         area.x,
@@ -758,10 +831,10 @@ pub(super) fn render_mobile_switcher(
     }
 
     let show_update_footer =
-        snapshot.update_available.is_some() && area.height.saturating_sub(2) >= 3;
+        snapshot.update_available.is_some() && area.height.saturating_sub(header_height + 1) >= 3;
     let body_height = area
         .height
-        .saturating_sub(2)
+        .saturating_sub(header_height + 1)
         .saturating_sub(u16::from(show_update_footer));
     if show_update_footer {
         let footer_y = area.bottom().saturating_sub(1);

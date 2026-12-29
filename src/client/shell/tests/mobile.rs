@@ -61,11 +61,11 @@ fn mobile_layout_reserves_only_client_header() {
     let config = ClientShellConfig::from_config(&Config::default());
     let state = ClientShellState::new(config);
     let layout = state.layout(44, 20);
-    assert_eq!(layout.mobile_header, Rect::new(0, 0, 44, 1));
-    assert_eq!(layout.pane_surface, Rect::new(0, 1, 44, 19));
+    assert_eq!(layout.mobile_header, Rect::new(0, 0, 44, 2));
+    assert_eq!(layout.pane_surface, Rect::new(0, 2, 44, 18));
     assert_eq!(
         state.surface_size(44, 20),
-        ClientSurfaceSize { cols: 44, rows: 19 }
+        ClientSurfaceSize { cols: 44, rows: 18 }
     );
 }
 
@@ -216,16 +216,13 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
     state.set_pane_surface(projected_surface);
 
     let header = state.compose(44, 30).expect("mobile header");
-    let header_text = header
-        .cells
-        .iter()
-        .map(|cell| cell.symbol.as_str())
-        .collect::<String>();
-    assert!(header_text.contains("client-shell"), "{header_text:?}");
-    assert!(header_text.contains("pi"), "{header_text:?}");
-    assert!(header_text.contains("◉1"), "{header_text:?}");
-    assert_eq!(state.hits.mobile_switch.y, 0);
-    assert_eq!(state.hits.mobile_switch.height, 1);
+    let header_row0 = display_row_text(&header, 0);
+    let header_row1 = display_row_text(&header, 1);
+    assert!(header_row0.contains("client-shell"), "{header_row0:?}");
+    assert!(header_row0.contains("[◉1]"), "{header_row0:?}");
+    assert!(!header_row0.contains('☰'), "{header_row0:?}");
+    assert!(header_row1.contains("pi"), "{header_row1:?}");
+    assert_eq!(state.hits.mobile_switch, Rect::new(0, 0, 44, 2));
 
     let click = |rect: Rect| {
         RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -268,6 +265,7 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
         "switcher must clear the pane surface"
     );
     for expected in [
+        "[× close]",
         "Tabs",
         "Agents",
         "Spaces",
@@ -281,6 +279,9 @@ fn mobile_header_and_switcher_render_released_sections_and_stable_targets() {
             "missing {expected}: {tabs_text}"
         );
     }
+    let switcher_tab_rect = tab_hit_rect(&state, MobileSwitcherTab::Spaces);
+    assert_eq!(switcher_tab_rect.y, 1);
+    assert_eq!(switcher_tab_rect.height, 2);
     let tab_hit = state
         .hits
         .mobile_targets
@@ -908,7 +909,7 @@ fn display_row_text(frame: &FrameData, y: u16) -> String {
 }
 
 #[test]
-fn mobile_single_row_header_displays_focused_pane_name_and_remote_badge() {
+fn mobile_header_displays_workspace_and_focused_pane_name_with_remote_badge() {
     let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     let mut projected = snapshot();
@@ -918,10 +919,14 @@ fn mobile_single_row_header_displays_focused_pane_name_and_remote_badge() {
     state.set_snapshot(Box::new(projected.clone()));
     state.set_pane_surface(surface());
 
-    let header = display_row_text(&state.compose(48, 20).expect("header"), 0);
-    assert!(header.contains("herdr · api-server"), "{header:?}");
+    let frame = state.compose(48, 20).expect("header");
+    let row0 = display_row_text(&frame, 0);
+    let row1 = display_row_text(&frame, 1);
+    assert!(row0.contains("▸ herdr"), "{row0:?}");
+    assert!(!row0.contains('☰'), "{row0:?}");
+    assert!(row1.contains("api-server"), "{row1:?}");
 
-    // 远端聚焦终端应带 🌐 前缀。
+    // 远端聚焦终端第 1 行应带 🌐 前缀。
     state.core_state = Some((
         ClientEndpointId::Local,
         state.active_snapshot_generation.unwrap_or(0),
@@ -933,27 +938,27 @@ fn mobile_single_row_header_displays_focused_pane_name_and_remote_badge() {
             machines: Vec::new(),
         },
     ));
-    let remote_header = display_row_text(&state.compose(48, 20).expect("remote header"), 0);
+    let remote_row1 = display_row_text(&state.compose(48, 20).expect("remote header"), 1);
     assert!(
-        remote_header.contains(&format!("{badge} api-server")),
-        "{remote_header:?}"
+        remote_row1.contains(&format!("{badge} api-server")),
+        "{remote_row1:?}"
     );
 
-    // 32 列窄屏优先保证 pane 名字可见，省略工作区前缀。
-    let narrow_header = display_row_text(&state.compose(32, 20).expect("narrow header"), 0);
+    // 32 列窄屏第 1 行依然完整展示 🌐 api-server。
+    let narrow_row1 = display_row_text(&state.compose(32, 20).expect("narrow header"), 1);
     assert!(
-        narrow_header.contains(&format!("{badge} api-server")),
-        "{narrow_header:?}"
+        narrow_row1.contains(&format!("{badge} api-server")),
+        "{narrow_row1:?}"
     );
 
-    // 无人工命名/agent 名时回退 cwd 末级目录名，且与工作区同名时不重复拼接。
+    // 无人工命名/agent 名时回退 cwd 末级目录名。
     projected.panes[0].label = None;
+    projected.panes[0].foreground_cwd = None;
     projected.panes[0].cwd = Some("/tmp/herdr".into());
     state.core_state = None;
     state.set_snapshot(Box::new(projected));
-    let cwd_header = display_row_text(&state.compose(48, 20).expect("cwd header"), 0);
-    assert!(cwd_header.contains("herdr"), "{cwd_header:?}");
-    assert!(!cwd_header.contains("herdr · herdr"), "{cwd_header:?}");
+    let cwd_row1 = display_row_text(&state.compose(48, 20).expect("cwd header"), 1);
+    assert!(cwd_row1.contains("herdr"), "{cwd_row1:?}");
 }
 
 #[test]
@@ -997,13 +1002,17 @@ fn mobile_header_quick_buttons_jump_blocked_step_tabs_and_zoom() {
         tokens: Vec::new(),
         focused: false,
     });
-    state.set_snapshot(Box::new(projected));
+    state.set_snapshot(Box::new(projected.clone()));
     state.set_pane_surface(surface());
 
-    let header = display_row_text(&state.compose(48, 20).expect("quick header"), 0);
-    assert!(header.contains("1/2"), "{header:?}");
-    assert!(header.contains("◉1"), "{header:?}");
-    assert!(header.contains("⤢"), "{header:?}");
+    let frame = state.compose(48, 20).expect("quick header");
+    let row0 = display_row_text(&frame, 0);
+    let row1 = display_row_text(&frame, 1);
+    assert!(row0.contains("1/2"), "{row0:?}");
+    assert!(row0.contains("[◉1]"), "{row0:?}");
+    assert!(row1.contains("[‹]"), "{row1:?}");
+    assert!(row1.contains("[›]"), "{row1:?}");
+    assert!(row1.contains("[↗]"), "{row1:?}");
 
     let click = |rect: Rect| {
         RawInputEvent::Mouse(crossterm::event::MouseEvent {
@@ -1014,7 +1023,7 @@ fn mobile_header_quick_buttons_jump_blocked_step_tabs_and_zoom() {
         })
     };
 
-    // 点击 blocked 徽章直跳 pane_2。
+    // 点击 [◉1] 直跳 pane_2。
     let (blocked_rect, _, _) = state.hits.mobile_blocked.clone().expect("blocked hit");
     let jumped = state.handle_raw_events(vec![click(blocked_rect)]);
     assert!(jumped.actions.iter().any(|action| matches!(
@@ -1026,7 +1035,7 @@ fn mobile_header_quick_buttons_jump_blocked_step_tabs_and_zoom() {
             )
     )));
 
-    // 点击 › 切换到 tab_2。
+    // 点击 [›] 切换到 tab_2。
     let next_tab = state.handle_raw_events(vec![click(state.hits.mobile_next_tab)]);
     assert!(next_tab.actions.iter().any(|action| matches!(
         action,
@@ -1037,13 +1046,20 @@ fn mobile_header_quick_buttons_jump_blocked_step_tabs_and_zoom() {
             )
     )));
 
-    // 点击 ⤢ 触发 Zoom。
+    // 点击 [↗] 触发 Zoom。
     let zoomed = state.handle_raw_events(vec![click(state.hits.mobile_zoom)]);
     assert!(zoomed.actions.iter().any(|action| matches!(
         action,
         ClientShellAction::Endpoint { request, .. }
             if matches!(&request.method, crate::api::schema::Method::PaneZoom(_))
     )));
+
+    // 无第 0 行右侧元素冲突时（单 tab + 无 blocked），Zoom 热区向上扩展至 2 行高。
+    projected.tabs.truncate(1);
+    projected.agents.clear();
+    state.set_snapshot(Box::new(projected));
+    state.compose(48, 20).expect("single tab zoom header");
+    assert_eq!(state.hits.mobile_zoom.height, 2);
 }
 
 #[test]
