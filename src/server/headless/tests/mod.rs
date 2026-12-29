@@ -8598,3 +8598,284 @@ fn core_control_sync_moves_shell_client_and_prevents_stale_writeback() {
     );
     shutdown_test_runtimes(&mut server);
 }
+
+#[tokio::test]
+async fn core_park_pane_and_single_slot_peek_replacement() {
+    use herdr_core_client::wire::{self, encode_frame, FrameKind};
+    use herdr_core_client::HerdrCoreClient;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let mut sbr = BufReader::new(sr);
+    let fake_server = tokio::spawn(async move {
+        let mut hello_line = String::new();
+        sbr.read_line(&mut hello_line).await.unwrap();
+        let hello_req: serde_json::Value = serde_json::from_str(&hello_line).unwrap();
+        let mut hello_resp = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": hello_req["id"],
+            "result": {
+                "generation": 1,
+                "version": "test",
+                "core": { "id": "c1", "name": "test" },
+                "framed": true,
+                "methods": [],
+                "features": []
+            }
+        }))
+        .unwrap();
+        hello_resp.push(b'\n');
+        sw.write_all(&hello_resp).await.unwrap();
+        sw.flush().await.unwrap();
+
+        let mut next_channel = 10u32;
+        while let Ok(Some(frame)) = wire::read_frame(&mut sbr).await {
+            if frame.channel != 0 {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "terminal.attach" => {
+                    let ch = next_channel;
+                    next_channel += 1;
+                    let addr = req["params"]["terminal"].as_str().unwrap_or("t1");
+                    serde_json::json!({
+                        "channel": ch,
+                        "terminal": {
+                            "address": addr,
+                            "state": "live",
+                            "cwd": "/tmp"
+                        }
+                    })
+                }
+                _ => serde_json::json!({}),
+            };
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": result,
+            }))
+            .unwrap();
+            sw.write_all(&encode_frame(0, FrameKind::DATA, &resp).unwrap())
+                .await
+                .unwrap();
+            sw.flush().await.unwrap();
+        }
+    });
+
+    let (cr, cw) = tokio::io::split(client_io);
+    let core_client = HerdrCoreClient::connect_io(cr, cw, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let sock_dir = std::env::temp_dir().join(format!(
+        "hct-park-peek-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(&sock_dir);
+    let (ctrl_listener, control_rx) =
+        crate::tui_control::ControlListener::bind(sock_dir.join("control.sock")).unwrap();
+    let bridge = crate::core_bridge::CoreBridge::from_client(core_client.clone());
+    let (layout_save_tx, layout_save_events_rx, layout_save_abort) =
+        crate::core_tui::spawn_layout_save_worker(
+            bridge.clone_layout_store(),
+            bridge.clone_meta_layout_store(),
+            0,
+            0,
+        );
+    let (bridge_events_tx, bridge_events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let bridge_task = tokio::spawn(async move {
+        let _tx = bridge_events_tx;
+        std::future::pending::<()>().await;
+    });
+    let (label_sync_tx, _label_sync_rx) = tokio::sync::mpsc::unbounded_channel();
+    let label_task = tokio::spawn(std::future::pending::<()>());
+    let (_machines_tx, machines_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (machines_refresh_tx, _machines_refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+    let machines_task = tokio::spawn(std::future::pending::<()>());
+
+    let mut server = test_headless_server();
+    let ws = crate::workspace::Workspace::test_new("main");
+    server.app.state.workspaces = vec![ws];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.core_runtime = Some(crate::core_tui::InProcessCoreRuntime {
+        bridge,
+        bridge_events_rx,
+        bridge_events_abort: bridge_task.abort_handle(),
+        bridge_events_closed: false,
+        control_rx,
+        control_closed: false,
+        _control_listener: ctrl_listener,
+        where_sync_dirty: false,
+        label_sync_tx,
+        label_sync_abort: label_task.abort_handle(),
+        layout_save_tx,
+        layout_save_events_rx,
+        layout_save_events_closed: false,
+        layout_save_abort,
+        layout_index: crate::app_layout_doc::SharedLayoutIndex::default(),
+        last_synced_doc: crate::app_layout_doc::HerdrAppDoc::default(),
+        last_synced_version: 0,
+        remote_cleared_spaces: false,
+        force_initial_doc_write: false,
+        layout_writes_suspended: true,
+        core_state_generation: 1,
+        cached_core_state: None,
+        machines: Vec::new(),
+        machines_rx,
+        machines_closed: false,
+        machines_refresh_tx,
+        machines_abort: machines_task.abort_handle(),
+        layout_save_deadline: None,
+        initial_attach_deadline: None,
+        last_focused_pane: None,
+        peek_pane: None,
+        exit_on_last_client_disconnect: false,
+        ever_had_client: false,
+    });
+
+    async fn make_attached_payload(
+        server: &HeadlessServer,
+        client: &HerdrCoreClient,
+        pane_id: crate::layout::PaneId,
+        addr: &str,
+    ) -> (
+        crate::terminal::TerminalState,
+        crate::terminal::TerminalRuntime,
+    ) {
+        let rt = crate::terminal::TerminalRuntime::attach_herdr_core(
+            pane_id,
+            client.clone(),
+            addr,
+            24,
+            80,
+            4096,
+            server.app.state.host_terminal_theme,
+            None,
+            server.app.event_tx.clone(),
+            server.app.render_notify.clone(),
+            server.app.render_dirty.clone(),
+            crate::pane::AgentDetection::Disabled,
+        )
+        .await
+        .expect("attach fake hc terminal");
+        let tid = crate::terminal::TerminalId::alloc();
+        let state = crate::terminal::TerminalState::new(tid, std::path::PathBuf::from("/tmp"));
+        (state, rt)
+    }
+
+    // 1. 首次 peek t1：挂载浮窗并记录 peek_pane。
+    let p1 = crate::layout::PaneId::alloc();
+    let payload1 = make_attached_payload(&server, &core_client, p1, "t1").await;
+    let (resp1, changed1) = server.complete_core_prepared_attach(p1, "float", true, Ok(payload1));
+    assert!(changed1);
+    assert_eq!(resp1["ok"], true);
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, Some(p1));
+    assert!(server.app.state.workspaces[0].tabs[0].is_floating(p1));
+
+    // 2. 再次 peek t2：自动将未置顶的 p1 park 回游离态，并更新 peek_pane 为 p2。
+    let p2 = crate::layout::PaneId::alloc();
+    let payload2 = make_attached_payload(&server, &core_client, p2, "t2").await;
+    let (resp2, changed2) = server.complete_core_prepared_attach(p2, "float", true, Ok(payload2));
+    assert!(changed2);
+    assert_eq!(resp2["ok"], true);
+    assert!(
+        server
+            .core_runtime
+            .as_ref()
+            .unwrap()
+            .bridge
+            .pane_for_address("t1")
+            .is_none(),
+        "旧预览 t1 应自动收回游离态"
+    );
+    assert!(!server.app.state.workspaces[0].tabs[0]
+        .panes
+        .contains_key(&p1));
+    assert!(server.app.state.workspaces[0].tabs[0].is_floating(p2));
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, Some(p2));
+
+    // 3. 置顶 p2 后再 peek t3：p2 必须保留。
+    server.app.state.workspaces[0].tabs[0]
+        .floating
+        .set_pinned(p2, true);
+    let p3 = crate::layout::PaneId::alloc();
+    let payload3 = make_attached_payload(&server, &core_client, p3, "t3").await;
+    let (_, changed3) = server.complete_core_prepared_attach(p3, "float", true, Ok(payload3));
+    assert!(changed3);
+    assert!(server.app.state.workspaces[0].tabs[0]
+        .panes
+        .contains_key(&p2));
+    assert!(server.app.state.workspaces[0].tabs[0].is_floating(p3));
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, Some(p3));
+
+    // 4. 将 p3 嵌入平铺布局后再 peek t4：p3 必须保留。
+    assert!(server.app.state.workspaces[0].tabs[0].embed_pane(p3));
+    assert!(!server.app.state.workspaces[0].tabs[0].is_floating(p3));
+    let p4 = crate::layout::PaneId::alloc();
+    let payload4 = make_attached_payload(&server, &core_client, p4, "t4").await;
+    let (_, changed4) = server.complete_core_prepared_attach(p4, "float", true, Ok(payload4));
+    assert!(changed4);
+    assert!(server.app.state.workspaces[0].tabs[0]
+        .panes
+        .contains_key(&p3));
+    assert!(server.app.state.workspaces[0].tabs[0].is_floating(p4));
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, Some(p4));
+
+    // 5. KeepTerminal（is_peek=false）即使 place=float 也不得顶掉 peek_pane。
+    let p5 = crate::layout::PaneId::alloc();
+    let payload5 = make_attached_payload(&server, &core_client, p5, "t5").await;
+    let (_, changed5) = server.complete_core_prepared_attach(p5, "float", false, Ok(payload5));
+    assert!(changed5);
+    assert!(server.app.state.workspaces[0].tabs[0]
+        .panes
+        .contains_key(&p4));
+    assert!(server.app.state.workspaces[0].tabs[0].is_floating(p5));
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, Some(p4));
+
+    // 6. EndpointCoreAction::ParkPane 收起 p4：移除窗格、清空 peek_pane 并递增 core_state_generation。
+    let p4_public = server.app.public_pane_id(0, p4).expect("p4 public pane id");
+    let gen_before = server
+        .core_runtime
+        .as_ref()
+        .unwrap()
+        .core_state_generation();
+    let parked = server.handle_client_shell_core_action(
+        1,
+        crate::protocol::endpoint::EndpointCoreAction::ParkPane { pane_id: p4_public },
+    );
+    assert!(parked);
+    assert!(!server.app.state.workspaces[0].tabs[0]
+        .panes
+        .contains_key(&p4));
+    assert!(server
+        .core_runtime
+        .as_ref()
+        .unwrap()
+        .bridge
+        .pane_for_address("t4")
+        .is_none());
+    assert_eq!(server.core_runtime.as_ref().unwrap().peek_pane, None);
+    assert!(
+        server
+            .core_runtime
+            .as_ref()
+            .unwrap()
+            .core_state_generation()
+            > gen_before
+    );
+
+    drop(server.core_runtime.take());
+    shutdown_test_runtimes(&mut server);
+    core_client.shutdown().await;
+    let _ = fake_server.await;
+    let _ = fs::remove_dir_all(&sock_dir);
+}

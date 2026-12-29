@@ -60,6 +60,7 @@ impl ClientContextMenuOverlay {
                 floating,
                 can_float,
                 can_move_to_tab,
+                can_park,
                 ..
             } => {
                 let mut items = vec![item("Rename pane", Action::RenamePane)];
@@ -93,17 +94,18 @@ impl ClientContextMenuOverlay {
                         Action::TogglePin,
                     ));
                 }
-                items.extend([
-                    item(
-                        if *right_click_passthrough {
-                            "Use Herdr right-click menu"
-                        } else {
-                            "Send right-clicks to pane"
-                        },
-                        Action::ToggleRightClickPassthrough,
-                    ),
-                    item("Close pane", Action::ClosePane),
-                ]);
+                items.push(item(
+                    if *right_click_passthrough {
+                        "Use Herdr right-click menu"
+                    } else {
+                        "Send right-clicks to pane"
+                    },
+                    Action::ToggleRightClickPassthrough,
+                ));
+                if *can_park {
+                    items.push(item("Park to background", Action::ParkPane));
+                }
+                items.push(item("Close pane", Action::ClosePane));
                 items
             }
             ClientContextMenuTarget::PaneMoveTab { targets, .. } => {
@@ -213,6 +215,7 @@ impl ClientShellState {
                 floating: pane.floating,
                 can_float,
                 can_move_to_tab,
+                can_park: self.active_core_state().is_some(),
             },
             x,
             y,
@@ -551,8 +554,17 @@ impl ClientShellState {
                 }),
                 outcome,
             ),
+            ClientContextMenuAction::ParkPane => self.request_pane_park(pane_id, outcome),
             ClientContextMenuAction::ClosePane => self.request_pane_close(pane_id, outcome),
             _ => {}
+        }
+    }
+
+    pub(super) fn request_pane_park(&mut self, pane_id: String, outcome: &mut ClientShellInput) {
+        if let Ok(msg) = crate::protocol::endpoint::core_action_message(
+            &crate::protocol::endpoint::EndpointCoreAction::ParkPane { pane_id },
+        ) {
+            outcome.requests.push(msg);
         }
     }
 }

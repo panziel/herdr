@@ -485,3 +485,98 @@ fn dragging_a_pane_border_onto_another_tab_moves_the_pane() {
     assert_moves_pane_1_to_build(method);
     assert!(state.chrome_drag.is_none());
 }
+
+fn core_actions(outcome: &ClientShellInput) -> Vec<crate::protocol::endpoint::EndpointCoreAction> {
+    outcome
+        .requests
+        .iter()
+        .filter_map(|msg| match msg {
+            crate::protocol::ClientMessage::EndpointControl { kind, data }
+                if kind == crate::protocol::endpoint::CORE_ACTION_KIND =>
+            {
+                serde_json::from_str(data).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn enable_core_state(state: &mut ClientShellState) {
+    let ep = state.active_endpoint_id.clone();
+    let gen = state.active_snapshot_generation.unwrap_or(0);
+    state.core_state = Some((
+        ep,
+        gen,
+        crate::protocol::endpoint::EndpointCoreState {
+            boot_id: "boot-1".into(),
+            revision: 1,
+            ..Default::default()
+        },
+    ));
+}
+
+#[test]
+fn park_button_and_context_menu_are_hidden_without_core_state() {
+    use super::super::pane_buttons::PaneButtonAction;
+
+    let mut state = state_with(two_tab_snapshot(), " shell ");
+    let frame = state.compose(106, 20).expect("frame");
+    let border = top_border(&frame, state.hits.panes[0].rect);
+    assert!(border.ends_with("─[⇥]─[↗]─[x]─┐"), "{border}");
+    assert!(!state
+        .hits
+        .pane_buttons
+        .iter()
+        .any(|btn| btn.action == PaneButtonAction::Park));
+
+    state.open_pane_context_menu("pane_1".into(), 2, 2);
+    assert!(!context_menu_labels(&state).contains(&"Park to background".to_owned()));
+}
+
+#[test]
+fn park_button_and_context_menu_emit_park_pane_in_core_mode() {
+    use super::super::pane_buttons::PaneButtonAction;
+    use crate::protocol::endpoint::EndpointCoreAction;
+
+    let mut state = state_with(two_tab_snapshot(), " shell ");
+    enable_core_state(&mut state);
+    let frame = state.compose(106, 20).expect("frame");
+    let border = top_border(&frame, state.hits.panes[0].rect);
+    assert!(border.ends_with("─[⇥]─[↗]─[-]─[x]─┐"), "{border}");
+
+    let park_rect = button(&state, "pane_1", PaneButtonAction::Park);
+    let outcome = click(&mut state, park_rect);
+    assert_eq!(
+        core_actions(&outcome),
+        vec![EndpointCoreAction::ParkPane {
+            pane_id: "pane_1".into()
+        }]
+    );
+    assert!(methods(&outcome).is_empty(), "park 按钮不得触发 PaneClose");
+
+    state.open_pane_context_menu("pane_1".into(), 2, 2);
+    let labels = context_menu_labels(&state);
+    let park_idx = labels
+        .iter()
+        .position(|label| label == "Park to background")
+        .expect("菜单应包含 Park to background");
+    let close_idx = labels
+        .iter()
+        .position(|label| label == "Close pane")
+        .expect("菜单应包含 Close pane");
+    assert_eq!(park_idx + 1, close_idx);
+
+    let mut menu_outcome = ClientShellInput::default();
+    state.activate_context_menu_item(park_idx, &mut menu_outcome);
+    assert_eq!(
+        core_actions(&menu_outcome),
+        vec![EndpointCoreAction::ParkPane {
+            pane_id: "pane_1".into()
+        }]
+    );
+    assert!(
+        methods(&menu_outcome).is_empty(),
+        "Park to background 不得触发 PaneClose"
+    );
+    assert!(state.overlay.is_none());
+}

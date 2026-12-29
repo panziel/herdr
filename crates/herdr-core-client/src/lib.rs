@@ -6,7 +6,9 @@ pub mod layout_store;
 pub mod types;
 pub mod wire;
 
-pub use client::{AttachStream, ConnectConfig, EventSubscription, HerdrCoreClient, StreamEvent};
+pub use client::{
+    resolve_hc_binary, AttachStream, ConnectConfig, EventSubscription, HerdrCoreClient, StreamEvent,
+};
 pub use events::{DocChange, EventBatch, EventKind, EventLines, SEEN_LABEL_KEY};
 pub use layout_store::{
     format_where_label, seen_label_map, where_label_map, CoreDocLayoutStore, SaveOutcome,

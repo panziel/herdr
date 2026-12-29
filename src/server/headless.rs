@@ -315,6 +315,18 @@ fn spawn_windows_client_accept_thread(
     })
 }
 
+fn is_unpinned_floating_pane(app: &crate::app::App, pane_id: crate::layout::PaneId) -> bool {
+    app.state.workspaces.iter().any(|ws| {
+        ws.find_tab_index_for_pane(pane_id).is_some_and(|tab_idx| {
+            ws.tabs[tab_idx]
+                .floating
+                .panes()
+                .iter()
+                .any(|pane| pane.id == pane_id && !pane.pinned)
+        })
+    })
+}
+
 impl HeadlessServer {
     /// Creates and starts the headless server.
     ///
@@ -917,7 +929,7 @@ impl HeadlessServer {
                                         .and_then(serde_json::Value::as_str)
                                         .filter(|s| !s.is_empty())
                                         .unwrap_or("tab");
-                                    addr.map(|a| (a.to_owned(), place.to_owned()))
+                                    addr.map(|a| (a.to_owned(), place.to_owned(), false))
                                 }
                                 Some("terminal.peek") => {
                                     let args =
@@ -926,11 +938,11 @@ impl HeadlessServer {
                                         .get("terminal")
                                         .and_then(serde_json::Value::as_str)
                                         .filter(|s| !s.is_empty());
-                                    addr.map(|a| (a.to_owned(), "float".to_owned()))
+                                    addr.map(|a| (a.to_owned(), "float".to_owned(), true))
                                 }
                                 _ => None,
                             };
-                        if let Some((addr, place)) = maybe_async_attach {
+                        if let Some((addr, place, is_peek)) = maybe_async_attach {
                             let focus_before = self.shell_focus_targets();
                             let focused_tabs_before = self.focused_shell_tabs();
                             if let Some(reused) = crate::tui_control::focus_existing_terminal_pane(
@@ -986,6 +998,7 @@ impl HeadlessServer {
                                         .send(ServerEvent::CorePreparedAttach {
                                             pane_id,
                                             place,
+                                            is_peek,
                                             payload: Box::new(crate::server::client_transport::PreparedAttachPayload { result }),
                                             reply: Some(reply),
                                         })
@@ -1006,6 +1019,16 @@ impl HeadlessServer {
                                     &req.cmd,
                                 );
                             let _ = req.reply.send(resp);
+                            if core_rt.peek_pane.is_some_and(|pid| {
+                                !self
+                                    .app
+                                    .state
+                                    .workspaces
+                                    .iter()
+                                    .any(|ws| ws.find_tab_index_for_pane(pid).is_some())
+                            }) {
+                                core_rt.peek_pane = None;
+                            }
                             if outcome.mutated {
                                 self.sync_shell_clients_after_core_change(
                                     outcome.focus_clients,
@@ -1610,6 +1633,7 @@ impl HeadlessServer {
                             .send(ServerEvent::CorePreparedAttach {
                                 pane_id,
                                 place: "float".to_owned(),
+                                is_peek: true,
                                 payload: Box::new(
                                     crate::server::client_transport::PreparedAttachPayload {
                                         result,
@@ -1676,6 +1700,7 @@ impl HeadlessServer {
                             .send(ServerEvent::CorePreparedAttach {
                                 pane_id,
                                 place,
+                                is_peek: false,
                                 payload: Box::new(
                                     crate::server::client_transport::PreparedAttachPayload {
                                         result,
@@ -1689,6 +1714,39 @@ impl HeadlessServer {
                             warn!(address = %address, "回投侧边栏 keep 结果失败：服务端事件循环已关闭");
                         }
                     });
+                }
+            }
+            EndpointCoreAction::ParkPane { pane_id } => {
+                let focus_before = self.shell_focus_targets();
+                let focused_tabs_before = self.focused_shell_tabs();
+                match crate::tui_control::park_pane_by_public_id(
+                    &mut self.app,
+                    &mut core_rt.bridge,
+                    &pane_id,
+                ) {
+                    Ok((parked_pane_id, addr)) => {
+                        info!(
+                            pane = %pane_id,
+                            terminal = ?addr,
+                            "已将窗格退回后台游离态"
+                        );
+                        if core_rt.peek_pane == Some(parked_pane_id) {
+                            core_rt.peek_pane = None;
+                        }
+                        self.sync_shell_clients_after_core_change(
+                            false,
+                            true,
+                            focus_before,
+                            &focused_tabs_before,
+                        );
+                        core_rt.where_sync_dirty = true;
+                        core_rt.mark_core_state_dirty();
+                        core_rt.schedule_layout_save();
+                        changed = true;
+                    }
+                    Err(err) => {
+                        warn!(pane = %pane_id, error = %err, "将窗格退回后台游离态失败");
+                    }
                 }
             }
             EndpointCoreAction::OpenOnMachine { machine } => {
@@ -2426,6 +2484,106 @@ impl HeadlessServer {
     }
 
     /// Handles a server event. Returns true if the event requires a re-render.
+    fn complete_core_prepared_attach(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+        place: &str,
+        is_peek: bool,
+        result: Result<
+            (
+                crate::terminal::TerminalState,
+                crate::terminal::TerminalRuntime,
+            ),
+            String,
+        >,
+    ) -> (serde_json::Value, bool) {
+        let Some(mut core_rt) = self.core_runtime.take() else {
+            if let Ok((_, runtime)) = result {
+                runtime.detach();
+            }
+            return (
+                serde_json::json!({ "error": "core runtime unavailable" }),
+                false,
+            );
+        };
+        let focus_before = self.shell_focus_targets();
+        let focused_tabs_before = self.focused_shell_tabs();
+        let (resp, changed) = match result {
+            Ok((terminal, runtime)) => {
+                // 单预览槽：挂载新的 peek 浮窗前，先收起前一个未置顶的 peek 浮窗，避免浮窗坐标层叠偏移。
+                if is_peek {
+                    let addr = runtime.herdr_core_address().unwrap_or("");
+                    if self.app.state.active.is_some()
+                        && core_rt.bridge.pane_for_address(addr).is_none()
+                    {
+                        if let Some(prev_peek) = core_rt.peek_pane.take() {
+                            if prev_peek != pane_id
+                                && is_unpinned_floating_pane(&self.app, prev_peek)
+                            {
+                                match crate::tui_control::park_pane_by_id(
+                                    &mut self.app,
+                                    &mut core_rt.bridge,
+                                    prev_peek,
+                                ) {
+                                    Ok(parked_addr) => {
+                                        info!(
+                                            pane = prev_peek.raw(),
+                                            terminal = ?parked_addr,
+                                            "切换预览前已自动收回旧预览浮窗"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            pane = prev_peek.raw(),
+                                            error = %err,
+                                            "切换预览前自动收回旧预览浮窗失败"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match crate::tui_control::mount_attached_terminal(
+                    &mut self.app,
+                    &mut core_rt.bridge,
+                    pane_id,
+                    terminal,
+                    runtime,
+                    place,
+                ) {
+                    Ok(val) => {
+                        if is_peek
+                            && val.get("reused").and_then(serde_json::Value::as_bool) != Some(true)
+                        {
+                            core_rt.peek_pane = Some(pane_id);
+                        }
+                        self.sync_shell_clients_after_core_change(
+                            true,
+                            true,
+                            focus_before,
+                            &focused_tabs_before,
+                        );
+                        core_rt.where_sync_dirty = true;
+                        core_rt.mark_core_state_dirty();
+                        core_rt.schedule_layout_save();
+                        (val, true)
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "挂载异步 attach 终端失败");
+                        (serde_json::json!({ "error": err }), false)
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "异步 attach 终端失败");
+                (serde_json::json!({ "error": err }), false)
+            }
+        };
+        self.core_runtime = Some(core_rt);
+        (resp, changed)
+    }
+
     fn handle_server_event(&mut self, ev: ServerEvent) -> bool {
         if self.handoff_in_progress && Self::ignore_client_event_during_handoff(&ev) {
             return false;
@@ -2850,57 +3008,15 @@ impl HeadlessServer {
             ServerEvent::CorePreparedAttach {
                 pane_id,
                 place,
+                is_peek,
                 payload,
                 reply,
             } => {
-                let result = payload.result;
-                let Some(mut core_rt) = self.core_runtime.take() else {
-                    if let Ok((_, runtime)) = result {
-                        runtime.detach();
-                    }
-                    if let Some(reply_tx) = reply {
-                        let _ = reply_tx
-                            .send(serde_json::json!({ "error": "core runtime unavailable" }));
-                    }
-                    return false;
-                };
-                let focus_before = self.shell_focus_targets();
-                let focused_tabs_before = self.focused_shell_tabs();
-                let (resp, changed) = match result {
-                    Ok((terminal, runtime)) => match crate::tui_control::mount_attached_terminal(
-                        &mut self.app,
-                        &mut core_rt.bridge,
-                        pane_id,
-                        terminal,
-                        runtime,
-                        &place,
-                    ) {
-                        Ok(val) => {
-                            self.sync_shell_clients_after_core_change(
-                                true,
-                                true,
-                                focus_before,
-                                &focused_tabs_before,
-                            );
-                            core_rt.where_sync_dirty = true;
-                            core_rt.mark_core_state_dirty();
-                            core_rt.schedule_layout_save();
-                            (val, true)
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "挂载异步 attach 终端失败");
-                            (serde_json::json!({ "error": err }), false)
-                        }
-                    },
-                    Err(err) => {
-                        warn!(error = %err, "异步 attach 终端失败");
-                        (serde_json::json!({ "error": err }), false)
-                    }
-                };
+                let (resp, changed) =
+                    self.complete_core_prepared_attach(pane_id, &place, is_peek, payload.result);
                 if let Some(reply_tx) = reply {
                     let _ = reply_tx.send(resp);
                 }
-                self.core_runtime = Some(core_rt);
                 changed
             }
             ServerEvent::ClientShellCoreAction { client_id, action } => {

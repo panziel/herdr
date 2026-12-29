@@ -8,6 +8,7 @@ use crate::workspace::floating::pin_button_rect;
 pub(super) enum PaneButtonAction {
     MoveToTab,
     ToggleZoom,
+    Park,
     Close,
 }
 
@@ -26,6 +27,7 @@ fn button_label(action: PaneButtonAction, zoomed: bool) -> &'static str {
         PaneButtonAction::MoveToTab => "[⇥]",
         PaneButtonAction::ToggleZoom if zoomed => "[↙]",
         PaneButtonAction::ToggleZoom => "[↗]",
+        PaneButtonAction::Park => "[-]",
         PaneButtonAction::Close => "[x]",
     }
 }
@@ -34,6 +36,7 @@ fn button_label(action: PaneButtonAction, zoomed: bool) -> &'static str {
 fn pane_buttons(
     snapshot: &ClientShellSnapshot,
     pane_id: &str,
+    can_park: bool,
 ) -> Vec<(PaneButtonAction, &'static str)> {
     let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
         return Vec::new();
@@ -46,12 +49,15 @@ fn pane_buttons(
         .iter()
         .filter(|other| other.tab_id == tab.tab_id)
         .count();
-    let mut buttons = Vec::with_capacity(3);
+    let mut buttons = Vec::with_capacity(4);
     if super::pane_move::pane_has_move_target(snapshot, pane) {
         buttons.push(PaneButtonAction::MoveToTab);
     }
     if tab_pane_count > 1 {
         buttons.push(PaneButtonAction::ToggleZoom);
+    }
+    if can_park {
+        buttons.push(PaneButtonAction::Park);
     }
     buttons.push(PaneButtonAction::Close);
     buttons
@@ -65,6 +71,7 @@ pub(super) fn render_pane_buttons(
     hits: &mut ShellHitMap,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    can_park: bool,
 ) {
     if !config.mouse_capture {
         return;
@@ -75,7 +82,7 @@ pub(super) fn render_pane_buttons(
         if hit.popup {
             continue;
         }
-        let buttons = pane_buttons(snapshot, &hit.pane_id);
+        let buttons = pane_buttons(snapshot, &hit.pane_id, can_park);
         // 命中表按从上到下排列，排在前面的浮动窗格会盖住本窗格的边框。
         placed.extend(place_buttons(frame, hit, &hits.panes[..index], &buttons));
     }
@@ -176,6 +183,7 @@ impl ClientShellState {
                 }),
                 outcome,
             ),
+            PaneButtonAction::Park => self.request_pane_park(button.pane_id, outcome),
             PaneButtonAction::Close => self.request_pane_close(button.pane_id, outcome),
         }
         outcome.repaint = true;

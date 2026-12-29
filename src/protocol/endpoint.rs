@@ -93,6 +93,9 @@ pub enum EndpointCoreAction {
         #[serde(default = "default_keep_place")]
         place: String,
     },
+    ParkPane {
+        pane_id: String,
+    },
     OpenOnMachine {
         machine: String,
     },
@@ -568,6 +571,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<EndpointCoreAction>(&data).unwrap(),
             action
+        );
+        let park_action = EndpointCoreAction::ParkPane {
+            pane_id: "w1:p2".into(),
+        };
+        let super::super::ClientMessage::EndpointControl { kind, data } =
+            core_action_message(&park_action).unwrap()
+        else {
+            panic!("expected client endpoint control");
+        };
+        assert_eq!(kind, CORE_ACTION_KIND);
+        assert_eq!(
+            serde_json::from_str::<EndpointCoreAction>(&data).unwrap(),
+            park_action
         );
         assert_eq!(
             serde_json::from_str::<EndpointCoreAction>(r#"{"action":"future_op"}"#).unwrap(),

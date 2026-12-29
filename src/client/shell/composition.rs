@@ -388,7 +388,13 @@ impl ClientShellState {
         });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
         pane_icons::render_pane_title_icons(&mut frame, &mut self.hits, snapshot, &self.config);
-        pane_buttons::render_pane_buttons(&mut frame, &mut self.hits, snapshot, &self.config);
+        pane_buttons::render_pane_buttons(
+            &mut frame,
+            &mut self.hits,
+            snapshot,
+            &self.config,
+            core_state.is_some(),
+        );
         self.render_pane_hover(&mut frame);
         self.render_card_hover(&mut frame);
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());

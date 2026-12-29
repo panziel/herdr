@@ -233,6 +233,7 @@ pub(crate) struct InProcessCoreRuntime {
     pub(crate) layout_save_deadline: Option<Instant>,
     pub(crate) initial_attach_deadline: Option<Instant>,
     pub(crate) last_focused_pane: Option<PaneId>,
+    pub(crate) peek_pane: Option<PaneId>,
     pub(crate) exit_on_last_client_disconnect: bool,
     pub(crate) ever_had_client: bool,
 }
@@ -978,6 +979,11 @@ fn run_core_host_inner(
             session: hc_session,
             ..Default::default()
         };
+        info!(
+            hc_binary = %connect_cfg.hc_binary.display(),
+            session = ?connect_cfg.session,
+            "正在连接 herdr-core"
+        );
         let (mut bridge, bridge_events_rx, bridge_events_abort) =
             CoreBridge::connect_with_doc(connect_cfg, layout_doc_name)
                 .await
@@ -1162,6 +1168,7 @@ fn run_core_host_inner(
             layout_save_deadline: None,
             initial_attach_deadline: Some(Instant::now() + INITIAL_ATTACH_TIMEOUT),
             last_focused_pane: None,
+            peek_pane: None,
             exit_on_last_client_disconnect: true,
             ever_had_client: false,
         };
@@ -1337,6 +1344,7 @@ mod tests {
             layout_save_deadline: None,
             initial_attach_deadline: None,
             last_focused_pane: None,
+            peek_pane: None,
             exit_on_last_client_disconnect: false,
             ever_had_client: false,
         };

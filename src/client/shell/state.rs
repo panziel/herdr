@@ -548,6 +548,7 @@ pub(super) enum ClientContextMenuAction {
     TogglePin,
     NewFloatingPane,
     ToggleRightClickPassthrough,
+    ParkPane,
     ClosePane,
     MoveToTab,
     /// Index into the tab choices of a `PaneMoveTab` menu.
@@ -579,6 +580,7 @@ pub(super) enum ClientContextMenuTarget {
         /// False for the only tiled pane of its tab, which must stay tiled.
         can_float: bool,
         can_move_to_tab: bool,
+        can_park: bool,
     },
     PaneMoveTab {
         pane_id: String,

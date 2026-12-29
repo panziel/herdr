@@ -620,6 +620,7 @@ pub(crate) enum ServerEvent {
     CorePreparedAttach {
         pane_id: crate::layout::PaneId,
         place: String,
+        is_peek: bool,
         payload: Box<PreparedAttachPayload>,
         reply: Option<tokio::sync::oneshot::Sender<serde_json::Value>>,
     },

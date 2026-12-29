@@ -1031,6 +1031,46 @@ fn detach_or_close_pane(
     Ok(addr)
 }
 
+/// 按内部 `PaneId` 将窗格退回 `herdr-core` 后台游离态（仅断开 attach 流，保留远端进程继续运行）。
+pub(crate) fn park_pane_by_id(
+    app: &mut App,
+    bridge: &mut CoreBridge,
+    pane_id: PaneId,
+) -> Result<Option<String>, String> {
+    let location = app
+        .state
+        .workspaces
+        .iter()
+        .enumerate()
+        .find_map(|(ws_idx, ws)| {
+            ws.find_tab_index_for_pane(pane_id)
+                .map(|tab_idx| (ws_idx, tab_idx))
+        });
+    let Some((ws_idx, tab_idx)) = location else {
+        return Err(format!("找不到窗格 {}", pane_id.raw()));
+    };
+    let addr = detach_or_close_pane(app, bridge, ws_idx, tab_idx, pane_id, false)?;
+    app.state.mark_session_dirty();
+    Ok(addr)
+}
+
+/// 按公开窗格 ID（如 `w1:p2`）将窗格退回 `herdr-core` 后台游离态。
+pub(crate) fn park_pane_by_public_id(
+    app: &mut App,
+    bridge: &mut CoreBridge,
+    public_pane_id: &str,
+) -> Result<(PaneId, Option<String>), String> {
+    let Some((ws_idx, pane_id)) = app.parse_pane_id(public_pane_id) else {
+        return Err(format!("找不到窗格 {public_pane_id}"));
+    };
+    let Some(tab_idx) = app.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
+        return Err(format!("找不到窗格 {public_pane_id}"));
+    };
+    let addr = detach_or_close_pane(app, bridge, ws_idx, tab_idx, pane_id, false)?;
+    app.state.mark_session_dirty();
+    Ok((pane_id, addr))
+}
+
 fn cleanup_after_tab_removed(app: &mut App, ws_idx: usize, removed_tab_idx: usize) {
     if app.state.workspaces[ws_idx].tabs.is_empty() {
         app.state.workspaces.remove(ws_idx);

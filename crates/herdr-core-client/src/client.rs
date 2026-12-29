@@ -40,13 +40,118 @@ pub struct ConnectConfig {
 impl Default for ConnectConfig {
     fn default() -> Self {
         Self {
-            hc_binary: PathBuf::from("hc"),
+            hc_binary: resolve_hc_binary(),
             session: None,
             extra_env: Vec::new(),
             remove_env: Vec::new(),
             call_timeout: Duration::from_secs(15),
         }
     }
+}
+
+#[cfg(unix)]
+fn hc_binary_name() -> &'static str {
+    "hc"
+}
+
+#[cfg(windows)]
+fn hc_binary_name() -> &'static str {
+    "hc.exe"
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(windows)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+#[cfg(unix)]
+fn default_hc_fallback_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+#[cfg(windows)]
+fn default_hc_fallback_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let profile = PathBuf::from(profile);
+        dirs.push(profile.join(".local").join("bin"));
+        dirs.push(profile.join(".cargo").join("bin"));
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local_app_data).join("Programs").join("herdr"));
+    }
+    dirs
+}
+
+fn resolve_hc_binary_with(
+    env_override: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+    path_var: Option<&std::ffi::OsStr>,
+    fallback_dirs: &[PathBuf],
+) -> PathBuf {
+    if let Some(explicit) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return explicit;
+    }
+    let bin_name = hc_binary_name();
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    // 非登录 SSH 往往缺少 ~/.local/bin 与 /opt/homebrew/bin，优先探测 herdr 同目录。
+    if let Some(sibling) = current_exe
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|dir| dir.join(bin_name))
+    {
+        if is_executable_file(&sibling) {
+            return sibling;
+        }
+    }
+    for dir in fallback_dirs {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from("hc")
+}
+
+/// 按 `HERDR_HC_BIN` -> `PATH` -> 当前可执行文件同目录 -> 常见安装目录顺序解析 `hc` 路径。
+pub fn resolve_hc_binary() -> PathBuf {
+    let env_override = std::env::var_os("HERDR_HC_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    let fallback_dirs = default_hc_fallback_dirs();
+    resolve_hc_binary_with(
+        env_override,
+        current_exe,
+        path_var.as_deref(),
+        &fallback_dirs,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1548,5 +1653,132 @@ mod tests {
         assert_eq!(view.name, "box");
         server.await.unwrap();
         client.shutdown().await;
+    }
+
+    fn create_test_hc_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-hc-resolve-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_hc_file(dir: &std::path::Path, executable: bool) -> PathBuf {
+        let path = dir.join(hc_binary_name());
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        let _ = executable;
+        path
+    }
+
+    #[test]
+    fn resolve_hc_binary_respects_priority_and_filters_invalid_candidates() {
+        let root = create_test_hc_dir("priority");
+        let path_dir = root.join("path");
+        let sibling_dir = root.join("sibling");
+        let fallback_dir = root.join("fallback");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let path_hc = write_test_hc_file(&path_dir, true);
+        let sibling_hc = write_test_hc_file(&sibling_dir, true);
+        let fallback_hc = write_test_hc_file(&fallback_dir, true);
+        let fake_exe = sibling_dir.join("herdr");
+        let joined_path = std::env::join_paths([&path_dir]).unwrap();
+
+        // 1. HERDR_HC_BIN 优先级最高。
+        let override_bin = root.join("custom-hc");
+        assert_eq!(
+            resolve_hc_binary_with(
+                Some(override_bin.clone()),
+                Some(fake_exe.clone()),
+                Some(&joined_path),
+                std::slice::from_ref(&fallback_dir),
+            ),
+            override_bin
+        );
+
+        // 2. PATH 优先于同目录和兜底目录。
+        assert_eq!(
+            resolve_hc_binary_with(
+                None,
+                Some(fake_exe.clone()),
+                Some(&joined_path),
+                std::slice::from_ref(&fallback_dir),
+            ),
+            path_hc
+        );
+
+        // 3. PATH 无 hc 时回退到当前可执行文件同目录（模拟非登录 SSH 绝对路径启动）。
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_path = std::env::join_paths([&empty_dir]).unwrap();
+        assert_eq!(
+            resolve_hc_binary_with(
+                None,
+                Some(fake_exe.clone()),
+                Some(&empty_path),
+                std::slice::from_ref(&fallback_dir),
+            ),
+            sibling_hc
+        );
+
+        // 4. 同目录也无 hc 时回退到常见安装目录。
+        assert_eq!(
+            resolve_hc_binary_with(
+                None,
+                Some(empty_dir.join("herdr")),
+                Some(&empty_path),
+                std::slice::from_ref(&fallback_dir),
+            ),
+            fallback_hc
+        );
+
+        // 5. 跳过同名目录。
+        let dir_hc = root.join("dir-with-hc-subdir");
+        std::fs::create_dir_all(dir_hc.join(hc_binary_name())).unwrap();
+        let dir_hc_path = std::env::join_paths([&dir_hc]).unwrap();
+        assert_eq!(
+            resolve_hc_binary_with(None, Some(empty_dir.join("herdr")), Some(&dir_hc_path), &[],),
+            PathBuf::from("hc")
+        );
+
+        // 6. Unix 下跳过无执行权限的同名文件。
+        #[cfg(unix)]
+        {
+            let non_exec_dir = root.join("non-exec");
+            std::fs::create_dir_all(&non_exec_dir).unwrap();
+            write_test_hc_file(&non_exec_dir, false);
+            let non_exec_path = std::env::join_paths([&non_exec_dir]).unwrap();
+            assert_eq!(
+                resolve_hc_binary_with(
+                    None,
+                    Some(empty_dir.join("herdr")),
+                    Some(&non_exec_path),
+                    &[],
+                ),
+                PathBuf::from("hc")
+            );
+        }
+
+        // 7. 全部未命中时返回裸 "hc"。
+        assert_eq!(
+            resolve_hc_binary_with(None, None, None, &[]),
+            PathBuf::from("hc")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
