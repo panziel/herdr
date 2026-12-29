@@ -359,7 +359,8 @@ impl App {
                 .focused_pane();
             self.launch_cwd_for_pane_in_workspace(ws_idx, pane_id)
         });
-        self.resolve_new_terminal_cwd(
+        self.resolve_local_spawn_cwd(
+            Some(ws_idx),
             follow_cwd.or_else(|| self.focused_pane_cwd_in_workspace(ws_idx)),
         )
     }
@@ -415,11 +416,10 @@ impl App {
         let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
         let host_terminal_theme = self.state.host_terminal_theme;
         let host_terminal_appearance = self.pane_host_terminal_appearance();
-        let cwd = pane
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| self.launch_cwd_for_pane_in_workspace(ws_idx, target_pane_id));
+        let cwd = pane.cwd.as_ref().map(PathBuf::from).or_else(|| {
+            let follow_cwd = self.launch_cwd_for_pane_in_workspace(ws_idx, target_pane_id);
+            Some(self.resolve_local_spawn_cwd(Some(ws_idx), follow_cwd))
+        });
         let extra_env = super::env::normalize_launch_env(pane.env.clone())
             .map_err(|(_, message)| message.to_string())?;
         let command = layout_command(pane)?;

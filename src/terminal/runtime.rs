@@ -29,6 +29,11 @@ impl TerminalRuntime {
         self.0.herdr_core_address()
     }
 
+    pub fn herdr_core_machine(&self) -> Option<&str> {
+        self.herdr_core_address()
+            .and_then(crate::terminal::herdr_core_address_machine)
+    }
+
     pub fn set_herdr_core_focus(&self, focused: bool) {
         self.0.set_herdr_core_focus(focused);
     }

@@ -2715,10 +2715,17 @@ impl PaneRuntime {
                 });
             }
         }
-        let created = client
-            .terminal_run(&run_params)
-            .await
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let created = client.terminal_run(&run_params).await.map_err(|err| {
+            warn!(
+                pane = pane_id.raw(),
+                on = ?run_params.on,
+                cwd = ?run_params.cwd,
+                argv = ?run_params.argv,
+                error = %err,
+                "herdr-core terminal_run failed"
+            );
+            std::io::Error::other(err.to_string())
+        })?;
         Self::attach_herdr_core(
             pane_id,
             client,

@@ -754,11 +754,27 @@ fn resolve_pane_target(
     Ok((ws_idx, tab_idx, pane_id))
 }
 
-fn resolve_cwd(app: &App, ws_idx: usize, args: &Value) -> PathBuf {
+fn resolve_cwd(
+    app: &App,
+    ws_idx: usize,
+    args: &Value,
+    target_machine: Option<&str>,
+    source_pane: Option<PaneId>,
+) -> PathBuf {
     if let Some(folder) = arg_str(args, "folder") {
         return crate::worktree::expand_tilde_path(folder);
     }
-    app.resolved_new_workspace_cwd_from(ws_idx)
+    if let Some(machine) = target_machine {
+        let pane_id = source_pane.or_else(|| app.state.workspaces.get(ws_idx)?.focused_pane_id());
+        return pane_id
+            .and_then(|id| app.pane_cwd_for_machine(ws_idx, id, Some(machine)))
+            .unwrap_or_default();
+    }
+    let follow_cwd = match source_pane {
+        Some(id) => app.launch_cwd_for_pane_in_workspace(ws_idx, id),
+        None => app.focused_pane_cwd_in_workspace(ws_idx),
+    };
+    app.resolve_local_spawn_cwd(Some(ws_idx), follow_cwd)
 }
 
 fn focus_pane_in_app(app: &mut App, ws_idx: usize, tab_idx: usize, pane_id: PaneId) {
@@ -1102,12 +1118,16 @@ fn dispatch_do(
 ) -> Result<Value, String> {
     match name {
         "space.new" => {
-            let cwd = arg_str(args, "folder")
-                .map(crate::worktree::expand_tilde_path)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+            let machine = arg_str(args, "machine").map(str::to_owned);
+            let cwd = if let Some(folder) = arg_str(args, "folder") {
+                crate::worktree::expand_tilde_path(folder)
+            } else if machine.is_some() {
+                PathBuf::new()
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+            };
             let focus = arg_bool(args, "focus", true);
             let argv = arg_argv(args);
-            let machine = arg_str(args, "machine").map(str::to_owned);
             let ws_idx = crate::terminal::with_target_machine(machine, || {
                 if let Some(argv) = argv.as_deref() {
                     app.create_workspace_with_argv(cwd, focus, argv)
@@ -1195,13 +1215,13 @@ fn dispatch_do(
                     .active
                     .ok_or_else(|| "当前没有活跃空间".to_owned())?
             };
-            let cwd = resolve_cwd(app, ws_idx, args);
+            let machine = arg_str(args, "machine").map(str::to_owned);
+            let cwd = resolve_cwd(app, ws_idx, args, machine.as_deref(), None);
             let focus = arg_bool(args, "focus", true);
             let (rows, cols) = app.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
             let shell_config = PaneShellConfig::new(&app.state.default_shell, app.state.shell_mode);
             let launch_env = PaneLaunchEnv::default();
             let argv = arg_argv(args);
-            let machine = arg_str(args, "machine").map(str::to_owned);
             let next_num = app.state.workspaces[ws_idx].next_tab_number();
             let (mut tab, terminal, runtime) =
                 crate::terminal::with_target_machine(machine, || {
@@ -1328,7 +1348,8 @@ fn dispatch_do(
             let direction = parse_split_direction(dir_raw)?;
             let focus = arg_bool(args, "focus", true);
             let (ws_idx, tab_idx, target_pane) = resolve_pane_target(app, bridge, args)?;
-            let cwd = resolve_cwd(app, ws_idx, args);
+            let machine = arg_str(args, "machine").map(str::to_owned);
+            let cwd = resolve_cwd(app, ws_idx, args, machine.as_deref(), Some(target_pane));
             let (rows, cols) = app.state.new_pane_size(crate::ui::NewPanePlacement::Split {
                 ws_idx,
                 target: target_pane,
@@ -1338,7 +1359,6 @@ fn dispatch_do(
             let launch_env = PaneLaunchEnv::default();
             let shell_config = PaneShellConfig::new(&app.state.default_shell, app.state.shell_mode);
             let argv = arg_argv(args);
-            let machine = arg_str(args, "machine").map(str::to_owned);
             let created = crate::terminal::with_target_machine(machine, || {
                 if let Some(argv) = argv.as_deref() {
                     app.state.workspaces[ws_idx].tabs[tab_idx].split_pane_argv(
@@ -1468,10 +1488,10 @@ fn dispatch_do(
                         .active
                         .ok_or_else(|| "当前没有活跃空间".to_owned())?;
                     let tab_idx = app.state.workspaces[ws_idx].active_tab_index();
-                    let cwd = resolve_cwd(app, ws_idx, args);
+                    let machine = arg_str(args, "machine").map(str::to_owned);
+                    let cwd = resolve_cwd(app, ws_idx, args, machine.as_deref(), None);
                     let (rows, cols) = app.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
                     let argv = arg_argv(args);
-                    let machine = arg_str(args, "machine").map(str::to_owned);
                     let created = crate::terminal::with_target_machine(machine, || {
                         if let Some(argv) = argv.as_deref() {
                             app.state.workspaces[ws_idx].tabs[tab_idx].create_floating_pane_argv(
@@ -2369,5 +2389,297 @@ mod tests {
                 reconcile_locations: false,
             }
         );
+    }
+
+    async fn spawn_mock_herdr_core(
+        remote_cwd: String,
+    ) -> (
+        herdr_core_client::HerdrCoreClient,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use herdr_core_client::wire::{self, encode_frame, FrameKind};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let recorded_runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_for_server = Arc::clone(&recorded_runs);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sbr = BufReader::new(sr);
+
+        let server = tokio::spawn(async move {
+            let mut line = String::new();
+            sbr.read_line(&mut line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&line).unwrap();
+            let hello_reply = json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "test",
+                    "core": { "id": "core-1", "name": "test-core" },
+                    "framed": true,
+                    "methods": [],
+                    "features": []
+                }
+            });
+            let mut hello_bytes = serde_json::to_vec(&hello_reply).unwrap();
+            hello_bytes.push(b'\n');
+            sw.write_all(&hello_bytes).await.unwrap();
+            sw.flush().await.unwrap();
+
+            let mut next_id = 1u32;
+            let mut next_channel = 1u32;
+            let mut last_terminal_by_addr = std::collections::HashMap::<String, Value>::new();
+            while let Ok(Some(frame)) = wire::read_frame(&mut sbr).await {
+                if frame.kind != FrameKind::Data {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&frame.payload) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap_or("");
+                let params = &req["params"];
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let result = match method {
+                    "terminal.run" => {
+                        recorded_for_server.lock().unwrap().push(params.clone());
+                        let on = params.get("on").and_then(Value::as_str);
+                        let addr = match on {
+                            Some(machine) => format!("{machine}/t{next_id}"),
+                            None => format!("t{next_id}"),
+                        };
+                        next_id += 1;
+                        let cwd = params
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if on.is_some() {
+                                remote_cwd.as_str()
+                            } else {
+                                "/tmp"
+                            })
+                            .to_owned();
+                        let rec = json!({
+                            "address": addr,
+                            "state": "live",
+                            "cwd": cwd,
+                            "cols": 80,
+                            "rows": 24,
+                        });
+                        last_terminal_by_addr.insert(addr, rec.clone());
+                        rec
+                    }
+                    "terminal.attach" => {
+                        let addr = params["terminal"].as_str().unwrap_or("t0");
+                        let channel = next_channel;
+                        next_channel += 1;
+                        let term = last_terminal_by_addr.get(addr).cloned().unwrap_or_else(|| {
+                            json!({
+                                "address": addr,
+                                "state": "live",
+                                "cwd": remote_cwd,
+                                "cols": 80,
+                                "rows": 24,
+                            })
+                        });
+                        json!({
+                            "channel": channel,
+                            "terminal": term,
+                        })
+                    }
+                    _ => json!({ "ok": true }),
+                };
+                let resp = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+                .unwrap();
+                if sw
+                    .write_all(&encode_frame(0, FrameKind::DATA, &resp).unwrap())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if sw.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let client =
+            herdr_core_client::HerdrCoreClient::connect_io(cr, cw, None, Duration::from_secs(5))
+                .await
+                .unwrap();
+        (client, recorded_runs, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_machine_terminal_creation_isolates_and_backfills_cwd() {
+        let local_ws_dir = std::env::temp_dir().join(format!(
+            "herdr-cross-machine-cwd-{}-{}",
+            std::process::id(),
+            crate::terminal::TerminalId::alloc()
+        ));
+        std::fs::create_dir_all(&local_ws_dir).unwrap();
+        let remote_default_cwd = "/remote/default/home".to_owned();
+        let remote_pane_cwd = "/remote/only/project".to_owned();
+
+        let (client, recorded_runs, server) =
+            spawn_mock_herdr_core(remote_default_cwd.clone()).await;
+        let _backend_guard = install_herdr_core_backend(HerdrCoreBackend::new(
+            client.clone(),
+            tokio::runtime::Handle::current(),
+            None,
+            true,
+        ));
+        let mut bridge = CoreBridge::from_client(client.clone());
+        let mut app = make_test_app();
+
+        // 1. 远端 space.new 未指定 folder 时，应发 cwd=None 并回填远端返回的 cwd。
+        let space_resp = dispatch_control_request(
+            &mut app,
+            &mut bridge,
+            &json!({ "do": "space.new", "args": { "name": "box", "machine": "box" } }),
+        );
+        assert_eq!(space_resp["ok"], true, "space.new 失败: {space_resp}");
+        let run0 = recorded_runs.lock().unwrap()[0].clone();
+        assert_eq!(run0["on"], "box");
+        assert!(
+            run0.get("cwd").is_none(),
+            "远端 space.new 不应发送本机 cwd: {run0}"
+        );
+        let remote_ws_idx = app.state.active.unwrap();
+        assert_eq!(
+            app.state.workspaces[remote_ws_idx].identity_cwd,
+            PathBuf::from(&remote_default_cwd)
+        );
+        let remote_root = app.state.workspaces[remote_ws_idx].tabs[0].root_pane;
+        let remote_tid = app.state.workspaces[remote_ws_idx].tabs[0]
+            .terminal_id(remote_root)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            app.state.terminals.get(&remote_tid).unwrap().cwd,
+            PathBuf::from(&remote_default_cwd)
+        );
+
+        // 将工作区 identity_cwd 设为本机目录，模拟本机空间里聚焦了一个远端终端。
+        app.state.workspaces[remote_ws_idx].identity_cwd = local_ws_dir.clone();
+        if let Some(rt) = app.terminal_runtimes.get(&remote_tid) {
+            rt.update_herdr_core_cwd(Some(PathBuf::from(&remote_pane_cwd)));
+        }
+        app.state.terminals.get_mut(&remote_tid).unwrap().cwd = PathBuf::from(&remote_pane_cwd);
+        let remote_ws_id = app.public_workspace_id(remote_ws_idx);
+        let remote_pane_id = app.public_pane_id(remote_ws_idx, remote_root).unwrap();
+
+        // 2. 聚焦远端终端时，API tab.create 和 pane.split 仍在本机创建并使用本机目录。
+        let tab_resp_raw = app.handle_api_request(crate::api::schema::Request {
+            id: "req_tab_local".into(),
+            method: crate::api::schema::Method::TabCreate(crate::api::schema::TabCreateParams {
+                workspace_id: Some(remote_ws_id.clone()),
+                cwd: None,
+                focus: false,
+                label: None,
+                env: Default::default(),
+            }),
+        });
+        let tab_resp: Value = serde_json::from_str(&tab_resp_raw).unwrap();
+        assert_eq!(tab_resp["result"]["type"], "tab_created", "{tab_resp}");
+        let run1 = recorded_runs.lock().unwrap()[1].clone();
+        assert!(
+            run1.get("on").is_none(),
+            "本机 tab.create 不应设置 on: {run1}"
+        );
+        assert_eq!(
+            run1["cwd"].as_str(),
+            local_ws_dir.to_str(),
+            "本机 tab.create 应回退到本地空间目录: {run1}"
+        );
+
+        let split_resp_raw = app.handle_api_request(crate::api::schema::Request {
+            id: "req_split_local".into(),
+            method: crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+                workspace_id: Some(remote_ws_id.clone()),
+                target_pane_id: Some(remote_pane_id.clone()),
+                direction: crate::api::schema::SplitDirection::Right,
+                ratio: None,
+                cwd: None,
+                focus: false,
+                right_click: crate::api::schema::PaneRightClickTarget::default(),
+                env: Default::default(),
+            }),
+        });
+        let split_resp: Value = serde_json::from_str(&split_resp_raw).unwrap();
+        assert_eq!(split_resp["result"]["type"], "pane_info", "{split_resp}");
+        let run2 = recorded_runs.lock().unwrap()[2].clone();
+        assert!(
+            run2.get("on").is_none(),
+            "本机 pane.split 不应设置 on: {run2}"
+        );
+        assert_eq!(
+            run2["cwd"].as_str(),
+            local_ws_dir.to_str(),
+            "本机 pane.split 应回退到本地空间目录: {run2}"
+        );
+
+        // 3. 远端 tab.new 当聚焦窗格同属 box 时继承远端目录；聚焦窗格为本机时发出 cwd=None。
+        let remote_tab_same = dispatch_control_request(
+            &mut app,
+            &mut bridge,
+            &json!({ "do": "tab.new", "args": { "space": remote_ws_id, "machine": "box", "focus": false } }),
+        );
+        assert_eq!(remote_tab_same["ok"], true, "{remote_tab_same}");
+        let run3 = recorded_runs.lock().unwrap()[3].clone();
+        assert_eq!(run3["on"], "box");
+        assert_eq!(run3["cwd"], remote_pane_cwd);
+
+        // 将焦点切到刚刚创建的本机分屏窗格。
+        let local_split_pane = app.state.workspaces[remote_ws_idx].tabs[0]
+            .pane_ids()
+            .into_iter()
+            .find(|pid| *pid != remote_root)
+            .unwrap();
+        app.state.workspaces[remote_ws_idx].tabs[0].focus_pane(local_split_pane);
+        let remote_tab_diff = dispatch_control_request(
+            &mut app,
+            &mut bridge,
+            &json!({ "do": "tab.new", "args": { "space": remote_ws_id, "machine": "box", "focus": false } }),
+        );
+        assert_eq!(remote_tab_diff["ok"], true, "{remote_tab_diff}");
+        let run4 = recorded_runs.lock().unwrap()[4].clone();
+        assert_eq!(run4["on"], "box");
+        assert!(
+            run4.get("cwd").is_none(),
+            "从本机窗格向远端创建 tab 不应发送本机 cwd: {run4}"
+        );
+
+        let local_split_public = app.public_pane_id(remote_ws_idx, local_split_pane).unwrap();
+        let remote_split_diff = dispatch_control_request(
+            &mut app,
+            &mut bridge,
+            &json!({ "do": "pane.split", "args": { "pane": local_split_public, "machine": "box", "focus": false } }),
+        );
+        assert_eq!(remote_split_diff["ok"], true, "{remote_split_diff}");
+        let run5 = recorded_runs.lock().unwrap()[5].clone();
+        assert_eq!(run5["on"], "box");
+        assert!(
+            run5.get("cwd").is_none(),
+            "从本机窗格向远端分屏不应发送本机 cwd: {run5}"
+        );
+
+        for (_, rt) in app.terminal_runtimes.drain() {
+            rt.detach();
+        }
+        drop(_backend_guard);
+        drop(bridge);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let _ = std::fs::remove_dir_all(&local_ws_dir);
     }
 }

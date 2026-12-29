@@ -375,23 +375,28 @@ impl App {
         let (env, _) = self.custom_command_env();
         let host_terminal_appearance = self.pane_host_terminal_appearance();
 
+        let (tab_idx, previous_focus, previous_zoomed) = {
+            let ws = self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .ok_or_else(|| std::io::Error::other("active workspace disappeared"))?;
+            let tab_idx = ws.active_tab_index();
+            let previous_focus = ws
+                .focused_pane_id()
+                .ok_or_else(|| std::io::Error::other("no focused pane"))?;
+            let previous_zoomed = ws.active_tab().map(|tab| tab.zoomed).unwrap_or(false);
+            (tab_idx, previous_focus, previous_zoomed)
+        };
+        let cwd = Some(self.resolve_local_spawn_cwd(
+            Some(ws_idx),
+            self.launch_cwd_for_pane_in_workspace(ws_idx, previous_focus),
+        ));
         let ws = self
             .state
             .workspaces
             .get_mut(ws_idx)
             .ok_or_else(|| std::io::Error::other("active workspace disappeared"))?;
-        let tab_idx = ws.active_tab_index();
-        let previous_focus = ws
-            .focused_pane_id()
-            .ok_or_else(|| std::io::Error::other("no focused pane"))?;
-        let previous_zoomed = ws.active_tab().map(|tab| tab.zoomed).unwrap_or(false);
-        let cwd = ws.active_tab().and_then(|tab| {
-            tab.cwd_for_pane(
-                previous_focus,
-                &self.state.terminals,
-                &self.terminal_runtimes,
-            )
-        });
         let new_pane = ws.split_focused_command(
             Direction::Horizontal,
             rows,

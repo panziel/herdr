@@ -429,19 +429,40 @@ impl Workspace {
                 render_dirty,
             )?
         };
+        let resolved_cwd = if initial_cwd.as_os_str().is_empty() {
+            terminal.cwd.clone()
+        } else {
+            initial_cwd
+        };
         let mut public_pane_numbers = HashMap::new();
         public_pane_numbers.insert(tab.root_pane, 1);
-        let (cached_git_space, cached_auto_label, cached_git_status_key) =
-            discover_workspace_git_identity(&initial_cwd);
+        let (cached_git_space, cached_auto_label, cached_git_status_key, cached_git_branch) =
+            if crate::terminal::current_target_machine().is_some() {
+                (
+                    None,
+                    fallback_label_from_cwd(&resolved_cwd),
+                    resolved_cwd.clone(),
+                    None,
+                )
+            } else {
+                let (git_space, auto_label, git_status_key) =
+                    discover_workspace_git_identity(&resolved_cwd);
+                (
+                    git_space,
+                    auto_label,
+                    git_status_key,
+                    git_branch(&resolved_cwd),
+                )
+            };
         Ok((
             Self {
                 id,
                 custom_name: None,
-                identity_cwd: initial_cwd.clone(),
-                cached_identity_cwd: initial_cwd.clone(),
+                identity_cwd: resolved_cwd.clone(),
+                cached_identity_cwd: resolved_cwd,
                 cached_auto_label,
                 cached_git_status_key,
-                cached_git_branch: git_branch(&initial_cwd),
+                cached_git_branch,
                 cached_git_ahead_behind: None,
                 cached_git_space,
                 worktree_space: None,

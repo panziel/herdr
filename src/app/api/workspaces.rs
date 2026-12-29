@@ -57,8 +57,13 @@ impl App {
         };
         let cwd = params.cwd.map(PathBuf::from).unwrap_or_else(|| {
             source_workspace_index.map_or_else(
-                || self.resolve_new_terminal_cwd(None),
-                |index| self.resolved_new_workspace_cwd_from(index),
+                || self.resolve_local_spawn_cwd(None, None),
+                |index| {
+                    self.resolve_local_spawn_cwd(
+                        Some(index),
+                        self.focused_pane_cwd_in_workspace(index),
+                    )
+                },
             )
         });
         let extra_env = match super::env::normalize_launch_env(params.env) {

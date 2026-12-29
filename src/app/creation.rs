@@ -35,17 +35,22 @@ pub(super) fn launch_cwd_for_terminal(
     >,
     terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
 ) -> Option<PathBuf> {
-    terminal_runtimes
+    if let Some(runtime) = terminal_runtimes.get(terminal_id) {
+        // 远端机器终端的 cwd 属于远端文件系统，不能作为本机跟随目录。
+        if runtime.herdr_core_machine().is_some() {
+            return None;
+        }
+        if let Some(cwd) = runtime.follow_cwd() {
+            return Some(cwd);
+        }
+    }
+    terminals
         .get(terminal_id)
-        .and_then(|runtime| runtime.follow_cwd())
-        .or_else(|| {
-            terminals
-                .get(terminal_id)
-                .map(|terminal| terminal.cwd.clone())
-        })
+        .map(|terminal| terminal.cwd.clone())
 }
 
 impl App {
+    #[cfg(test)]
     pub(super) fn seed_cwd_from_workspace(&self, ws_idx: usize) -> Option<PathBuf> {
         self.state
             .workspaces
@@ -53,7 +58,19 @@ impl App {
             .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
     }
 
-    pub(super) fn launch_cwd_for_pane_in_workspace(
+    pub(super) fn local_workspace_seed_cwd(&self, ws_idx: usize) -> Option<PathBuf> {
+        let workspace = self.state.workspaces.get(ws_idx)?;
+        workspace
+            .tabs
+            .first()
+            .and_then(|tab| tab.terminal_id(tab.root_pane))
+            .and_then(|terminal_id| {
+                launch_cwd_for_terminal(terminal_id, &self.state.terminals, &self.terminal_runtimes)
+            })
+            .or_else(|| Some(workspace.identity_cwd.clone()))
+    }
+
+    pub(crate) fn launch_cwd_for_pane_in_workspace(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
@@ -69,7 +86,28 @@ impl App {
         )
     }
 
-    pub(super) fn focused_pane_cwd_in_workspace(&self, ws_idx: usize) -> Option<PathBuf> {
+    pub(crate) fn pane_cwd_for_machine(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        target_machine: Option<&str>,
+    ) -> Option<PathBuf> {
+        let workspace = self.state.workspaces.get(ws_idx)?;
+        let tab = workspace
+            .tabs
+            .get(workspace.find_tab_index_for_pane(pane_id)?)?;
+        let terminal_id = tab.terminal_id(pane_id)?;
+        let runtime = self.terminal_runtimes.get(terminal_id);
+        let pane_machine = runtime.and_then(|rt| rt.herdr_core_machine());
+        if pane_machine != target_machine {
+            return None;
+        }
+        runtime
+            .and_then(|rt| rt.follow_cwd())
+            .or_else(|| self.state.terminals.get(terminal_id).map(|t| t.cwd.clone()))
+    }
+
+    pub(crate) fn focused_pane_cwd_in_workspace(&self, ws_idx: usize) -> Option<PathBuf> {
         let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
         self.launch_cwd_for_pane_in_workspace(ws_idx, pane_id)
     }
@@ -78,13 +116,37 @@ impl App {
         resolve_new_terminal_cwd(&self.state.new_terminal_cwd, follow_cwd)
     }
 
-    pub(crate) fn resolved_new_workspace_cwd_from(&self, ws_idx: usize) -> PathBuf {
-        let tab_idx = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .map(crate::workspace::Workspace::active_tab_index);
-        self.resolved_new_workspace_cwd_from_tab(ws_idx, tab_idx)
+    pub(crate) fn resolve_local_spawn_cwd(
+        &self,
+        ws_idx: Option<usize>,
+        follow_cwd: Option<PathBuf>,
+    ) -> PathBuf {
+        match &self.state.new_terminal_cwd {
+            NewTerminalCwdConfig::Follow => follow_cwd
+                .into_iter()
+                .chain(ws_idx.and_then(|idx| self.local_workspace_seed_cwd(idx)))
+                .chain(ws_idx.and_then(|idx| {
+                    self.state
+                        .workspaces
+                        .get(idx)
+                        .map(|ws| ws.identity_cwd.clone())
+                }))
+                .chain(std::env::var_os("HOME").map(PathBuf::from))
+                .chain(std::env::current_dir().ok())
+                .find(|candidate| candidate.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            NewTerminalCwdConfig::Home => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .into_iter()
+                .chain(std::env::current_dir().ok())
+                .find(|candidate| candidate.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            NewTerminalCwdConfig::Current => std::env::current_dir()
+                .ok()
+                .filter(|candidate| candidate.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            NewTerminalCwdConfig::Path(path) => crate::worktree::expand_tilde_path(path),
+        }
     }
 
     pub(crate) fn resolved_new_workspace_cwd_from_tab(
@@ -96,7 +158,7 @@ impl App {
             .and_then(|tab_idx| self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx))
             .map(crate::workspace::Tab::focused_pane)
             .and_then(|pane_id| self.launch_cwd_for_pane_in_workspace(ws_idx, pane_id))
-            .or_else(|| self.seed_cwd_from_workspace(ws_idx));
+            .or_else(|| self.local_workspace_seed_cwd(ws_idx));
         self.resolve_new_terminal_cwd(follow_cwd)
     }
 
@@ -485,4 +547,57 @@ fn terminal_agent_session_info(
             kind: session.session_ref.kind,
             value: session.session_ref.value.clone(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn resolve_local_spawn_cwd_falls_back_from_missing_dir_to_workspace_and_home() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let temp_dir = std::env::temp_dir().join(format!(
+            "herdr-local-spawn-cwd-{}-{}",
+            std::process::id(),
+            crate::terminal::TerminalId::alloc()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut ws = Workspace::test_new("local");
+        ws.identity_cwd = temp_dir.clone();
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+
+        let root_pane = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(root_pane)
+            .cloned()
+            .unwrap();
+        let missing = PathBuf::from("/nonexistent/remote/only/herdr-path");
+        app.state.terminals.get_mut(&terminal_id).unwrap().cwd = missing.clone();
+
+        // 聚焦窗格目录不存在时回退到空间本地 identity_cwd。
+        assert_eq!(
+            app.resolve_local_spawn_cwd(Some(0), Some(missing.clone())),
+            temp_dir
+        );
+
+        // 空间 identity_cwd 也不存在时回退到 HOME。
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        app.state.workspaces[0].identity_cwd = PathBuf::from("/nonexistent/workspace/dir");
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            if home.is_dir() {
+                assert_eq!(app.resolve_local_spawn_cwd(Some(0), Some(missing)), home);
+            }
+        }
+    }
 }

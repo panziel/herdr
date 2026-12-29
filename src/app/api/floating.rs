@@ -285,7 +285,7 @@ impl App {
         let cwd = cwd.map(PathBuf::from).or_else(|| {
             let focused = self.floating_tab(ws_idx, tab_idx)?.focused_pane();
             let follow_cwd = self.launch_cwd_for_pane_in_workspace(ws_idx, focused);
-            Some(self.resolve_new_terminal_cwd(follow_cwd))
+            Some(self.resolve_local_spawn_cwd(Some(ws_idx), follow_cwd))
         });
         let default_shell = self.state.default_shell.clone();
         let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;

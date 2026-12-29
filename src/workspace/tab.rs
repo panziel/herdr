@@ -173,11 +173,15 @@ impl Tab {
         };
 
         let terminal_id = TerminalId::alloc();
+        let terminal_cwd = if initial_cwd.as_os_str().is_empty() {
+            runtime.follow_cwd().unwrap_or(initial_cwd)
+        } else {
+            initial_cwd
+        };
         let terminal = match argv {
-            Some(argv) => {
-                TerminalState::new(terminal_id.clone(), initial_cwd).with_launch_argv(argv.to_vec())
-            }
-            None => TerminalState::new(terminal_id.clone(), initial_cwd),
+            Some(argv) => TerminalState::new(terminal_id.clone(), terminal_cwd)
+                .with_launch_argv(argv.to_vec()),
+            None => TerminalState::new(terminal_id.clone(), terminal_cwd),
         };
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(terminal_id));
@@ -568,9 +572,14 @@ impl Tab {
             ),
         }?;
         let terminal_id = TerminalId::alloc();
+        let terminal_cwd = if actual_cwd.as_os_str().is_empty() {
+            runtime.follow_cwd().unwrap_or(actual_cwd)
+        } else {
+            actual_cwd
+        };
         let terminal = match launch_argv {
-            Some(argv) => TerminalState::new(terminal_id, actual_cwd).with_launch_argv(argv),
-            None => TerminalState::new(terminal_id, actual_cwd),
+            Some(argv) => TerminalState::new(terminal_id, terminal_cwd).with_launch_argv(argv),
+            None => TerminalState::new(terminal_id, terminal_cwd),
         };
         Ok((terminal, runtime))
     }

@@ -38,6 +38,11 @@ pub(crate) fn current_target_machine() -> Option<String> {
     TARGET_MACHINE.with(|slot| slot.borrow().clone())
 }
 
+pub(crate) fn herdr_core_address_machine(address: &str) -> Option<&str> {
+    let (machine, _) = address.split_once('/')?;
+    (!machine.is_empty()).then_some(machine)
+}
+
 #[derive(Clone)]
 pub(crate) struct HerdrCoreBackend {
     pub(crate) client: HerdrCoreClient,
@@ -175,6 +180,17 @@ pub(crate) fn build_run_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn herdr_core_address_machine_parses_local_remote_and_empty_prefix() {
+        assert_eq!(herdr_core_address_machine("t1"), None);
+        assert_eq!(herdr_core_address_machine("/t1"), None);
+        assert_eq!(herdr_core_address_machine("box/t82"), Some("box"));
+        assert_eq!(
+            herdr_core_address_machine("10.189.148.16/t82"),
+            Some("10.189.148.16")
+        );
+    }
 
     #[test]
     fn build_run_params_injects_socket_and_preserves_env() {
