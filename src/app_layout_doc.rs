@@ -1484,7 +1484,8 @@ async fn attach_new_bundle(
     .map_err(|err| format!("attach 终端 {} 失败: {err}", record.address))?;
 
     let terminal_id = TerminalId::alloc();
-    let mut terminal_state = TerminalState::new(terminal_id.clone(), cwd);
+    let mut terminal_state = TerminalState::new(terminal_id.clone(), cwd)
+        .with_remote_machine(runtime.herdr_core_machine().map(str::to_owned));
     if let Some(meta) = term_meta {
         if let Some(label) = meta.manual_label.as_ref() {
             terminal_state.manual_label = Some(label.clone());

@@ -843,7 +843,8 @@ pub(crate) async fn prepare_live_terminal_attach(
     .map_err(|err| format!("attach 终端 {address} 失败: {err}"))?;
 
     let terminal_id = TerminalId::alloc();
-    let terminal = TerminalState::new(terminal_id, cwd);
+    let terminal = TerminalState::new(terminal_id, cwd)
+        .with_remote_machine(runtime.herdr_core_machine().map(str::to_owned));
     Ok((terminal, runtime))
 }
 
@@ -2568,6 +2569,15 @@ mod tests {
             app.state.terminals.get(&remote_tid).unwrap().cwd,
             PathBuf::from(&remote_default_cwd)
         );
+        assert_eq!(
+            app.state
+                .terminals
+                .get(&remote_tid)
+                .unwrap()
+                .remote_machine
+                .as_deref(),
+            Some("box")
+        );
 
         // 将工作区 identity_cwd 设为本机目录，模拟本机空间里聚焦了一个远端终端。
         app.state.workspaces[remote_ws_idx].identity_cwd = local_ws_dir.clone();
@@ -2600,6 +2610,18 @@ mod tests {
             run1["cwd"].as_str(),
             local_ws_dir.to_str(),
             "本机 tab.create 应回退到本地空间目录: {run1}"
+        );
+        let local_tab_root = app.state.workspaces[remote_ws_idx].tabs[1].root_pane;
+        let local_tab_tid = app.state.workspaces[remote_ws_idx].tabs[1]
+            .terminal_id(local_tab_root)
+            .unwrap();
+        assert_eq!(
+            app.state
+                .terminals
+                .get(local_tab_tid)
+                .unwrap()
+                .remote_machine,
+            None
         );
 
         let split_resp_raw = app.handle_api_request(crate::api::schema::Request {

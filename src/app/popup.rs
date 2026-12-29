@@ -153,9 +153,14 @@ impl App {
         let rows = resolved_geometry.inner.height;
         let cols = resolved_geometry.inner.width;
         let (runtime, launch_argv) = spawn(pane_id, rows, cols, cwd.clone(), &launch_env, self)?;
+        let remote_machine = runtime.herdr_core_machine().map(str::to_owned);
         let terminal = match launch_argv {
-            Some(argv) => TerminalState::new(terminal_id.clone(), cwd).with_launch_argv(argv),
-            None => TerminalState::new(terminal_id.clone(), cwd),
+            Some(argv) => TerminalState::new(terminal_id.clone(), cwd)
+                .with_launch_argv(argv)
+                .with_remote_machine(remote_machine),
+            None => {
+                TerminalState::new(terminal_id.clone(), cwd).with_remote_machine(remote_machine)
+            }
         };
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         self.state.terminals.insert(terminal_id.clone(), terminal);

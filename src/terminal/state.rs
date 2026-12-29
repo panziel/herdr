@@ -166,6 +166,7 @@ pub struct TerminalState {
     agent_process_acquisition_pending: bool,
     pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
     pub restore_error: Option<String>,
+    pub remote_machine: Option<String>,
 }
 
 impl TerminalState {
@@ -210,7 +211,13 @@ impl TerminalState {
             agent_process_acquisition_pending: false,
             pending_agent_resume_plan: None,
             restore_error: None,
+            remote_machine: None,
         }
+    }
+
+    pub fn with_remote_machine(mut self, machine: Option<String>) -> Self {
+        self.remote_machine = machine.filter(|name| !name.is_empty());
+        self
     }
 
     pub fn set_detected_agent_process_at(
@@ -2563,7 +2570,7 @@ impl TerminalState {
     }
 
     pub fn border_label(&self, show_agent_labels: bool) -> Option<String> {
-        self.effective_title().or_else(|| {
+        let base_label = self.effective_title().or_else(|| {
             self.manual_label.clone().or_else(|| {
                 show_agent_labels
                     .then(|| {
@@ -2572,7 +2579,19 @@ impl TerminalState {
                     })
                     .flatten()
             })
-        })
+        });
+        match self.remote_machine.as_deref() {
+            Some(machine) => {
+                let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+                match base_label.as_deref().map(str::trim) {
+                    Some(label) if !label.is_empty() => {
+                        Some(format!("{badge} {machine} · {label}"))
+                    }
+                    _ => Some(format!("{badge} {machine}")),
+                }
+            }
+            None => base_label,
+        }
     }
 
     fn recompute_effective_state(
@@ -4572,6 +4591,51 @@ mod tests {
         terminal.set_manual_label("reviewer".into());
         terminal.clear_manual_label();
         assert_eq!(terminal.border_label(true).as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn border_label_prefixes_remote_machine_badge() {
+        let mut terminal = test_terminal().with_remote_machine(Some("prod".into()));
+        let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+
+        assert_eq!(
+            terminal.border_label(false).as_deref(),
+            Some(format!("{badge} prod").as_str())
+        );
+
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        assert_eq!(
+            terminal.border_label(true).as_deref(),
+            Some(format!("{badge} prod · claude").as_str())
+        );
+
+        terminal.set_manual_label(" api ".into());
+        assert_eq!(
+            terminal.border_label(false).as_deref(),
+            Some(format!("{badge} prod · api").as_str())
+        );
+
+        terminal.set_agent_metadata(AgentMetadataReport {
+            source: "test".into(),
+            agent_label: None,
+            applies_to_source: None,
+            title: Some("build".into()),
+            display_agent: None,
+            state_labels: HashMap::new(),
+            clear_title: false,
+            clear_display_agent: false,
+            clear_state_labels: false,
+            ttl: None,
+            seq: None,
+        });
+        assert_eq!(
+            terminal.border_label(true).as_deref(),
+            Some(format!("{badge} prod · build").as_str())
+        );
+
+        let local = test_terminal().with_remote_machine(Some(String::new()));
+        assert_eq!(local.remote_machine, None);
+        assert_eq!(local.border_label(false), None);
     }
 
     #[test]

@@ -178,10 +178,13 @@ impl Tab {
         } else {
             initial_cwd
         };
+        let remote_machine = runtime.herdr_core_machine().map(str::to_owned);
         let terminal = match argv {
             Some(argv) => TerminalState::new(terminal_id.clone(), terminal_cwd)
-                .with_launch_argv(argv.to_vec()),
-            None => TerminalState::new(terminal_id.clone(), terminal_cwd),
+                .with_launch_argv(argv.to_vec())
+                .with_remote_machine(remote_machine),
+            None => TerminalState::new(terminal_id.clone(), terminal_cwd)
+                .with_remote_machine(remote_machine),
         };
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(terminal_id));
@@ -577,9 +580,14 @@ impl Tab {
         } else {
             actual_cwd
         };
+        let remote_machine = runtime.herdr_core_machine().map(str::to_owned);
         let terminal = match launch_argv {
-            Some(argv) => TerminalState::new(terminal_id, terminal_cwd).with_launch_argv(argv),
-            None => TerminalState::new(terminal_id, terminal_cwd),
+            Some(argv) => TerminalState::new(terminal_id, terminal_cwd)
+                .with_launch_argv(argv)
+                .with_remote_machine(remote_machine),
+            None => {
+                TerminalState::new(terminal_id, terminal_cwd).with_remote_machine(remote_machine)
+            }
         };
         Ok((terminal, runtime))
     }

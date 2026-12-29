@@ -816,7 +816,8 @@ fn restore_tab(
         match runtime_result {
             Ok(runtime) => {
                 let terminal_id = TerminalId::alloc();
-                let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
+                let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone())
+                    .with_remote_machine(runtime.herdr_core_machine().map(str::to_owned));
                 let preserve_metadata = was_imported || reattached_core_ok;
                 if preserve_metadata {
                     if let Some(argv) = saved_launch_argv {

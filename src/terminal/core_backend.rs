@@ -13,6 +13,8 @@ use std::sync::{
 use herdr_core_client::{DisplayFacts, HerdrCoreClient, InitialSize, RunParams};
 
 pub(crate) const HERDR_TUI_SOCKET_ENV: &str = "HERDR_TUI_SOCKET";
+/// 单码点 U+1F310（无变体选择符），在常见终端中稳定占 2 列。
+pub(crate) const REMOTE_TERMINAL_BADGE: &str = "🌐";
 
 thread_local! {
     static TARGET_MACHINE: RefCell<Option<String>> = const { RefCell::new(None) };

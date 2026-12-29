@@ -711,7 +711,11 @@ fn render_core_background_terminals_section(
             Style::default().fg(status_color(term.status, palette)),
         );
         let display = match &term.machine {
-            Some(machine) => format!("{machine}/{}", term.label),
+            Some(machine) => format!(
+                "{} {machine}/{}",
+                crate::terminal::REMOTE_TERMINAL_BADGE,
+                term.label
+            ),
             None => term.label.clone(),
         };
         let label_width = rect.width.saturating_sub(8);
@@ -1265,15 +1269,29 @@ mod core_sidebar_tests {
         assert_eq!(hits.core_background_terminals[0].1, "prod/t9");
         assert_eq!(hits.core_background_terminals[1].1, "t10");
         let rendered: String = (0..7)
-            .map(|y| (0..28).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .map(|y| {
+                let mut line = String::new();
+                let mut x = 0u16;
+                while x < 28 {
+                    let sym = buffer[(x, y)].symbol();
+                    line.push_str(sym);
+                    x += usize::from(display_width(sym)).max(1) as u16;
+                }
+                line
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Machines"));
         assert!(rendered.contains("prod"));
         assert!(rendered.contains("Background (2)"));
-        assert!(rendered.contains("prod/worker"));
+        let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+        assert!(rendered.contains(&format!("{badge} prod/worker")));
         assert!(rendered.contains("peek"));
-        assert!(rendered.contains("preview"));
+        let preview_line = rendered
+            .lines()
+            .find(|line| line.contains("preview"))
+            .unwrap();
+        assert!(!preview_line.contains(badge));
         assert!(rendered.contains("hide"));
     }
 

@@ -1466,6 +1466,51 @@ mod tests {
     }
 
     #[test]
+    fn pane_border_renderer_shows_remote_badge_and_truncates_safely() {
+        let badge = crate::terminal::REMOTE_TERMINAL_BADGE;
+        let mut app = AppState::test_new();
+        app.view.terminal_area = Rect::new(0, 0, 24, 3);
+        let ws = Workspace::test_new("remote");
+        let pane_id = ws.tabs[0].root_pane;
+        app.view.pane_infos = vec![PaneInfo {
+            id: pane_id,
+            rect: Rect::new(0, 0, 24, 3),
+            inner_rect: Rect::default(),
+            scrollbar_rect: None,
+            borders: Borders::ALL,
+            is_focused: true,
+        }];
+        let terminal_id = ws.tabs[0].panes[&pane_id].attached_terminal_id.clone();
+        let mut terminal_state = TerminalState::new(terminal_id.clone(), "/tmp".into())
+            .with_remote_machine(Some("prod".into()));
+        terminal_state.set_manual_label("worker-session-long".into());
+        app.terminals.insert(terminal_id, terminal_state);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_view_pane_borders(&app, &ws, &[], frame);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut top_row = String::new();
+        let mut x = 0u16;
+        while x < 24 {
+            let sym = buf[(x, 0)].symbol();
+            top_row.push_str(sym);
+            x += display_width(sym).max(1) as u16;
+        }
+        assert!(
+            top_row.contains(&format!(" {badge} prod · ")),
+            "top row missing remote badge: {top_row:?}"
+        );
+
+        let truncated = pane_border_title(&format!("{badge} prod · worker"), 10).unwrap();
+        assert!(display_width(&truncated) <= 8);
+    }
+
+    #[test]
     fn pane_border_title_parts_reserve_space_for_status() {
         let (title, status) =
             pane_border_title_parts(Some("claude"), Some(PaneBorderStatus::Running(0)), 30)

@@ -595,8 +595,12 @@ impl InProcessCoreRuntime {
                 .await
                 {
                     Ok(runtime) => {
-                        if let Some(old) = app.terminal_runtimes.insert(tid, runtime) {
+                        let remote_machine = runtime.herdr_core_machine().map(str::to_owned);
+                        if let Some(old) = app.terminal_runtimes.insert(tid.clone(), runtime) {
                             old.detach();
+                        }
+                        if let Some(term) = app.state.terminals.get_mut(&tid) {
+                            term.remote_machine = remote_machine;
                         }
                         info!(pane = pane_id.raw(), address = %rec.address, "已重新 attach 恢复后的 herdr-core 终端");
                         true
