@@ -78,6 +78,7 @@ impl ClientShellState {
             reveal_focused_tab: &mut self.reveal_focused_tab,
             sidebar_collapsed: false,
             sidebar_section_split: self.sidebar_section_split,
+            core_background_rows: self.core_background_rows,
             tab_drag_insert_index: None,
             pane_drop_tab_id: None,
             selected_workspace_id: self
@@ -252,6 +253,7 @@ impl ClientShellState {
                 reveal_focused_tab: &mut self.reveal_focused_tab,
                 sidebar_collapsed: self.sidebar_collapsed,
                 sidebar_section_split: self.sidebar_section_split,
+                core_background_rows: self.core_background_rows,
                 tab_drag_insert_index,
                 pane_drop_tab_id,
                 selected_workspace_id: self

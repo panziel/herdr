@@ -35,6 +35,19 @@ impl ClientShellState {
         }
     }
 
+    fn set_core_background_height_from_row(&mut self, row: u16, outcome: &mut ClientShellInput) {
+        let bounds = self.hits.core_background_drag_bounds;
+        if bounds.height < 2 {
+            return;
+        }
+        let total_height = bounds.bottom().saturating_sub(row).clamp(2, bounds.height);
+        let rows = total_height.saturating_sub(2);
+        if self.core_background_rows != Some(rows) {
+            self.core_background_rows = Some(rows);
+            outcome.repaint = true;
+        }
+    }
+
     fn pane_scrollbar_offset(
         hit: &PaneHit,
         row: u16,
@@ -1030,6 +1043,10 @@ impl ClientShellState {
                     self.set_sidebar_section_from_row(mouse.row, outcome);
                     return;
                 }
+                Some(ClientChromeDrag::CoreBackgroundSection) => {
+                    self.set_core_background_height_from_row(mouse.row, outcome);
+                    return;
+                }
                 Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset }) => {
                     if let Some(metrics) = self.hits.workspace_scroll_metrics {
                         let offset = crate::ui::scrollbar_offset_from_drag_row(
@@ -1420,7 +1437,9 @@ impl ClientShellState {
                             );
                         }
                     }
-                    ClientChromeDrag::SidebarWidth | ClientChromeDrag::SidebarSection => {
+                    ClientChromeDrag::SidebarWidth
+                    | ClientChromeDrag::SidebarSection
+                    | ClientChromeDrag::CoreBackgroundSection => {
                         self.persist_chrome_preferences(outcome);
                     }
                     drag @ ClientChromeDrag::FloatingPane(_) => {
@@ -2072,6 +2091,11 @@ impl ClientShellState {
                 if super::contains(self.hits.sidebar_section_divider, point) {
                     self.chrome_drag = Some(ClientChromeDrag::SidebarSection);
                     self.set_sidebar_section_from_row(mouse.row, outcome);
+                    return;
+                }
+                if super::contains(self.hits.core_background_divider, point) {
+                    self.chrome_drag = Some(ClientChromeDrag::CoreBackgroundSection);
+                    self.set_core_background_height_from_row(mouse.row, outcome);
                     return;
                 }
                 if super::contains(self.hits.workspace_scrollbar, point) {

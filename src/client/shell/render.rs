@@ -247,6 +247,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_focused_tab: &'a mut bool,
     pub(super) sidebar_collapsed: bool,
     pub(super) sidebar_section_split: f32,
+    pub(super) core_background_rows: Option<u16>,
     pub(super) tab_drag_insert_index: Option<usize>,
     pub(super) pane_drop_tab_id: Option<&'a str>,
     pub(super) selected_workspace_id: Option<&'a WorkspaceNavigationTarget>,
@@ -340,6 +341,8 @@ pub(super) fn render_shell(
         hits.endpoint_agents.clear();
         hits.core_machines.clear();
         hits.core_background_terminals.clear();
+        hits.core_background_divider = Rect::default();
+        hits.core_background_drag_bounds = Rect::default();
         hits.core_background_body = Rect::default();
         hits.core_background_scrollbar = Rect::default();
         hits.core_background_scroll_metrics = None;

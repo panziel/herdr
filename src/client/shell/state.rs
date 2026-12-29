@@ -104,6 +104,8 @@ pub(super) struct ShellHitMap {
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) core_machines: Vec<(Rect, String, bool)>,
     pub(super) core_background_terminals: Vec<(Rect, String)>,
+    pub(super) core_background_divider: Rect,
+    pub(super) core_background_drag_bounds: Rect,
     pub(super) core_background_body: Rect,
     pub(super) core_background_scrollbar: Rect,
     pub(super) core_background_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -206,6 +208,7 @@ pub(super) struct ClientTabPress {
 pub(super) enum ClientChromeDrag {
     SidebarWidth,
     SidebarSection,
+    CoreBackgroundSection,
     WorkspaceScrollbar {
         grab_row_offset: u16,
     },
@@ -925,6 +928,7 @@ pub(crate) struct ClientShellState {
     pub(super) sidebar_width_manual: bool,
     pub(super) sidebar_section_split: f32,
     pub(super) sidebar_section_split_manual: bool,
+    pub(super) core_background_rows: Option<u16>,
     pub(super) agent_panel_sort_manual: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
@@ -1104,6 +1108,7 @@ impl ClientShellState {
             sidebar_width_manual: preferences.sidebar_width.is_some(),
             sidebar_section_split,
             sidebar_section_split_manual: preferences.sidebar_section_split.is_some(),
+            core_background_rows: preferences.core_background_rows,
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
             last_sidebar_divider_click: None,
             chrome_drag: None,

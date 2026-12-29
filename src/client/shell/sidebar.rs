@@ -245,18 +245,27 @@ pub(crate) fn render_sidebar(
             raw
         }
     };
-    let bg_section_height = if core_bg_terminals.is_empty() {
+    // 顶部至少留 3 行 Agents 头部，底部留 1 行给侧边栏折叠按钮 «。
+    let bg_max_height = detail_area.height.saturating_sub(4);
+    let bg_section_height = if core_bg_terminals.is_empty() || bg_max_height < 2 {
         0
     } else {
-        // 顶部保留 3 行 Agents 头部，底部保留 1 行给侧边栏折叠按钮 «。
-        let raw =
-            (core_bg_terminals.len().min(5) as u16 + 1).min(detail_area.height.saturating_sub(4));
-        if raw < 2 {
-            0
-        } else {
-            raw
-        }
+        let desired_rows = state
+            .core_background_rows
+            .unwrap_or_else(|| core_bg_terminals.len().min(5) as u16);
+        desired_rows.saturating_add(2).clamp(2, bg_max_height)
     };
+    let bg_drag_bounds = if bg_section_height > 0 {
+        Rect::new(
+            detail_area.x,
+            detail_area.y.saturating_add(3),
+            detail_area.width,
+            bg_max_height,
+        )
+    } else {
+        Rect::default()
+    };
+    hits.core_background_drag_bounds = bg_drag_bounds;
     let workspace_footer_reserved = 1 + machines_section_height;
     let bg_footer_reserved = if bg_section_height > 0 {
         bg_section_height + 1
@@ -541,6 +550,7 @@ pub(crate) fn render_sidebar(
         );
     } else {
         *state.core_background_scroll = 0;
+        hits.core_background_divider = Rect::default();
         hits.core_background_body = Rect::default();
         hits.core_background_scrollbar = Rect::default();
         hits.core_background_scroll_metrics = None;
@@ -635,6 +645,7 @@ fn render_core_background_terminals_section(
 ) {
     if area.height < 2 || area.width == 0 {
         *scroll = 0;
+        hits.core_background_divider = Rect::default();
         hits.core_background_body = Rect::default();
         hits.core_background_scrollbar = Rect::default();
         hits.core_background_scroll_metrics = None;
@@ -642,10 +653,20 @@ fn render_core_background_terminals_section(
         return;
     }
     let palette = &config.palette;
+    let divider = Rect::new(area.x, area.y, area.width, 1);
+    hits.core_background_divider = divider;
+    put_text(
+        buffer,
+        divider.x,
+        divider.y,
+        divider.width,
+        &"─".repeat(divider.width as usize),
+        Style::default().fg(palette.surface_dim),
+    );
     put_text(
         buffer,
         area.x,
-        area.y,
+        area.y.saturating_add(1),
         area.width,
         &format!(" Background ({})", terminals.len()),
         Style::default()
@@ -654,9 +675,9 @@ fn render_core_background_terminals_section(
     );
     let body = Rect::new(
         area.x,
-        area.y.saturating_add(1),
+        area.y.saturating_add(2),
         area.width,
-        area.height.saturating_sub(1),
+        area.height.saturating_sub(2),
     );
     let viewport_rows = usize::from(body.height);
     let max_scroll = terminals.len().saturating_sub(viewport_rows);
@@ -1181,7 +1202,7 @@ mod core_sidebar_tests {
         let palette = Palette::catppuccin();
         let config = ClientShellConfig::from_config(&crate::config::Config::default());
         let mut hits = ShellHitMap::default();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 6));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 7));
 
         let machines = vec![
             crate::protocol::endpoint::EndpointCoreMachine {
@@ -1233,16 +1254,17 @@ mod core_sidebar_tests {
         let mut bg_scroll = 0;
         render_core_background_terminals_section(
             &mut buffer,
-            Rect::new(0, 3, 28, 3),
+            Rect::new(0, 3, 28, 4),
             &bg,
             &config,
             &mut bg_scroll,
             &mut hits,
         );
+        assert_eq!(hits.core_background_divider, Rect::new(0, 3, 28, 1));
         assert_eq!(hits.core_background_terminals.len(), 2);
         assert_eq!(hits.core_background_terminals[0].1, "prod/t9");
         assert_eq!(hits.core_background_terminals[1].1, "t10");
-        let rendered: String = (0..6)
+        let rendered: String = (0..7)
             .map(|y| (0..28).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
@@ -1304,6 +1326,7 @@ mod core_sidebar_tests {
             reveal_focused_tab: &mut reveal_tab,
             sidebar_collapsed: false,
             sidebar_section_split: 0.5,
+            core_background_rows: None,
             tab_drag_insert_index: None,
             pane_drop_tab_id: None,
             selected_workspace_id: None,
@@ -1425,5 +1448,108 @@ mod core_sidebar_tests {
         assert_eq!(state.hits.core_background_max_scroll, 0);
         assert_eq!(state.hits.core_background_scrollbar.width, 0);
         assert_eq!(state.hits.core_background_terminals.len(), 3);
+    }
+
+    #[test]
+    fn background_divider_resizes_down_to_header_only_and_persists() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-bg-divider-prefs-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut raw_config = crate::config::Config::default();
+        raw_config.ui.mouse_capture = true;
+        let config =
+            ClientShellConfig::from_config(&raw_config).with_preferences_path(path.clone());
+        let mut state = ClientShellState::new(config);
+        let mut snapshot = super::super::tests::snapshot();
+        snapshot.workspaces.truncate(1);
+        state.set_snapshot(Box::new(snapshot));
+        let terminals = (1..=8)
+            .map(
+                |i| crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                    address: format!("t{i}"),
+                    label: format!("bg-{i}"),
+                    cwd: "/tmp".into(),
+                    machine: None,
+                    status: crate::api::schema::AgentStatus::Idle,
+                    parent: None,
+                    peeking: false,
+                },
+            )
+            .collect();
+        let ep = state.active_endpoint_id.clone();
+        let gen = state.active_snapshot_generation.unwrap_or(0);
+        state.core_state = Some((
+            ep,
+            gen,
+            crate::protocol::endpoint::EndpointCoreState {
+                boot_id: "b1".into(),
+                revision: 1,
+                background_terminals: terminals,
+                ..Default::default()
+            },
+        ));
+
+        state.compose(100, 30).expect("initial compose");
+        let divider = state.hits.core_background_divider;
+        let bounds = state.hits.core_background_drag_bounds;
+        assert_eq!(divider.height, 1);
+
+        // 拖到最底：只剩分隔线 + Background 标题行（0 行条目）。
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider.x + 1,
+            row: divider.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: divider.x + 1,
+            row: bounds.bottom(),
+            modifiers: KeyModifiers::empty(),
+        })]);
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: divider.x + 1,
+            row: bounds.bottom(),
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(state.core_background_rows, Some(0));
+        state.compose(100, 30).expect("collapsed header compose");
+        assert!(state.hits.core_background_terminals.is_empty());
+        assert_eq!(state.hits.core_background_divider.height, 1);
+
+        // 再向上拉高并持久化。
+        let divider = state.hits.core_background_divider;
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider.x + 1,
+            row: divider.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let target_row = bounds.y + 1;
+        let expected_rows = bounds.bottom().saturating_sub(target_row).saturating_sub(2);
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: divider.x + 1,
+            row: target_row,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: divider.x + 1,
+            row: target_row,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(state.core_background_rows, Some(expected_rows));
+
+        let reloaded = ClientShellState::new(
+            ClientShellConfig::from_config(&raw_config).with_preferences_path(path.clone()),
+        );
+        assert_eq!(reloaded.core_background_rows, Some(expected_rows));
+        let _ = std::fs::remove_file(&path);
     }
 }
