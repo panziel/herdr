@@ -536,8 +536,15 @@ pub(crate) fn render_sidebar(
             bg_section_area,
             core_bg_terminals,
             config,
+            state.core_background_scroll,
             hits,
         );
+    } else {
+        *state.core_background_scroll = 0;
+        hits.core_background_body = Rect::default();
+        hits.core_background_scrollbar = Rect::default();
+        hits.core_background_scroll_metrics = None;
+        hits.core_background_max_scroll = 0;
     }
 
     hits.sidebar_toggle = Rect::new(
@@ -623,9 +630,15 @@ fn render_core_background_terminals_section(
     area: Rect,
     terminals: &[crate::protocol::endpoint::EndpointCoreBackgroundTerminal],
     config: &ClientShellConfig,
+    scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
     if area.height < 2 || area.width == 0 {
+        *scroll = 0;
+        hits.core_background_body = Rect::default();
+        hits.core_background_scrollbar = Rect::default();
+        hits.core_background_scroll_metrics = None;
+        hits.core_background_max_scroll = 0;
         return;
     }
     let palette = &config.palette;
@@ -639,9 +652,32 @@ fn render_core_background_terminals_section(
             .fg(palette.overlay0)
             .add_modifier(Modifier::BOLD),
     );
-    let max_rows = usize::from(area.height.saturating_sub(1));
-    for (idx, term) in terminals.iter().take(max_rows).enumerate() {
-        let rect = Rect::new(area.x, area.y + 1 + idx as u16, area.width, 1);
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    let viewport_rows = usize::from(body.height);
+    let max_scroll = terminals.len().saturating_sub(viewport_rows);
+    *scroll = (*scroll).min(max_scroll);
+    let metrics = crate::pane::ScrollMetrics {
+        offset_from_bottom: max_scroll.saturating_sub(*scroll),
+        max_offset_from_bottom: max_scroll,
+        viewport_rows,
+    };
+    hits.core_background_body = area;
+    hits.core_background_max_scroll = max_scroll;
+    hits.core_background_scroll_metrics = Some(metrics);
+    let show_scrollbar = max_scroll > 0 && body.width > 1;
+    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+    for (idx, term) in terminals
+        .iter()
+        .skip(*scroll)
+        .take(viewport_rows)
+        .enumerate()
+    {
+        let rect = Rect::new(body.x, body.y + idx as u16, content_width, 1);
         if term.peeking {
             buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
         }
@@ -684,6 +720,13 @@ fn render_core_background_terminals_section(
         );
         hits.core_background_terminals
             .push((rect, term.address.clone()));
+    }
+    if show_scrollbar {
+        let track = Rect::new(body.right().saturating_sub(1), body.y, 1, body.height);
+        hits.core_background_scrollbar = track;
+        super::scroll::render_list_scrollbar(buffer, track, metrics, palette);
+    } else {
+        hits.core_background_scrollbar = Rect::default();
     }
 }
 
@@ -1187,11 +1230,13 @@ mod core_sidebar_tests {
                 peeking: true,
             },
         ];
+        let mut bg_scroll = 0;
         render_core_background_terminals_section(
             &mut buffer,
             Rect::new(0, 3, 28, 3),
             &bg,
             &config,
+            &mut bg_scroll,
             &mut hits,
         );
         assert_eq!(hits.core_background_terminals.len(), 2);
@@ -1233,6 +1278,7 @@ mod core_sidebar_tests {
         let mut hits = ShellHitMap::default();
         let mut workspace_scroll = 0;
         let mut agent_scroll = 0;
+        let mut core_background_scroll = 0;
         let mut tab_scroll = 0;
         let mut reveal_ws = false;
         let mut reveal_tab = false;
@@ -1252,6 +1298,7 @@ mod core_sidebar_tests {
             remote_collapsed_groups: &remote_collapsed_groups,
             workspace_scroll: &mut workspace_scroll,
             agent_scroll: &mut agent_scroll,
+            core_background_scroll: &mut core_background_scroll,
             tab_scroll: &mut tab_scroll,
             reveal_focused_workspace: &mut reveal_ws,
             reveal_focused_tab: &mut reveal_tab,
@@ -1280,5 +1327,103 @@ mod core_sidebar_tests {
             bg_rect,
             hits.sidebar_toggle
         );
+    }
+
+    #[test]
+    fn background_section_scrolls_with_wheel_and_clamps_when_shrunk() {
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut config = crate::config::Config::default();
+        config.ui.mouse_capture = true;
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+        let mut snapshot = super::super::tests::snapshot();
+        snapshot.workspaces.truncate(1);
+        state.set_snapshot(Box::new(snapshot));
+        let make_terminals = |count: usize| {
+            (1..=count)
+                .map(
+                    |i| crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                        address: format!("t{i}"),
+                        label: format!("bg-{i}"),
+                        cwd: "/tmp".into(),
+                        machine: None,
+                        status: crate::api::schema::AgentStatus::Idle,
+                        parent: None,
+                        peeking: i == 6,
+                    },
+                )
+                .collect()
+        };
+        let ep = state.active_endpoint_id.clone();
+        let gen = state.active_snapshot_generation.unwrap_or(0);
+        state.core_state = Some((
+            ep.clone(),
+            gen,
+            crate::protocol::endpoint::EndpointCoreState {
+                boot_id: "b1".into(),
+                revision: 1,
+                background_terminals: make_terminals(8),
+                ..Default::default()
+            },
+        ));
+
+        state.compose(100, 30).expect("initial compose");
+        assert_eq!(state.hits.core_background_terminals.len(), 5);
+        assert_eq!(state.hits.core_background_max_scroll, 3);
+        assert!(state.hits.core_background_scrollbar.width == 1);
+        assert_eq!(
+            state.hits.core_background_terminals[0].0.right(),
+            state.hits.core_background_scrollbar.x,
+            "条目区域不得与滚动条重叠"
+        );
+        assert_eq!(state.hits.core_background_terminals[0].1, "t1");
+        assert_eq!(state.hits.core_background_terminals[4].1, "t5");
+
+        let body = state.hits.core_background_body;
+        for _ in 0..5 {
+            state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: body.x + 1,
+                row: body.y,
+                modifiers: KeyModifiers::empty(),
+            })]);
+        }
+        assert_eq!(state.core_background_scroll, 3);
+        state.compose(100, 30).expect("scrolled compose");
+        assert_eq!(state.hits.core_background_terminals[0].1, "t4");
+        assert_eq!(state.hits.core_background_terminals[4].1, "t8");
+        assert!(
+            state
+                .hits
+                .core_background_terminals
+                .iter()
+                .any(|(_, addr)| addr == "t6"),
+            "滚动后应能看到第 6 个终端 t6"
+        );
+
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: body.x + 1,
+            row: body.y + 1,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(state.core_background_scroll, 2);
+
+        // 终端数减少后重新渲染应自动回钳制，且不足一页时隐藏滚动条。
+        state.core_state = Some((
+            ep,
+            gen,
+            crate::protocol::endpoint::EndpointCoreState {
+                boot_id: "b1".into(),
+                revision: 2,
+                background_terminals: make_terminals(3),
+                ..Default::default()
+            },
+        ));
+        state.compose(100, 30).expect("shrunk compose");
+        assert_eq!(state.core_background_scroll, 0);
+        assert_eq!(state.hits.core_background_max_scroll, 0);
+        assert_eq!(state.hits.core_background_scrollbar.width, 0);
+        assert_eq!(state.hits.core_background_terminals.len(), 3);
     }
 }

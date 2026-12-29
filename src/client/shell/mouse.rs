@@ -1062,6 +1062,22 @@ impl ClientShellState {
                     }
                     return;
                 }
+                Some(ClientChromeDrag::CoreBackgroundScrollbar { grab_row_offset }) => {
+                    if let Some(metrics) = self.hits.core_background_scroll_metrics {
+                        let offset = crate::ui::scrollbar_offset_from_drag_row(
+                            metrics,
+                            self.hits.core_background_scrollbar,
+                            mouse.row,
+                            *grab_row_offset,
+                        );
+                        let next = metrics.max_offset_from_bottom.saturating_sub(offset);
+                        if next != self.core_background_scroll {
+                            self.core_background_scroll = next;
+                            outcome.repaint = true;
+                        }
+                    }
+                    return;
+                }
                 Some(ClientChromeDrag::NavigatorScrollbar { grab_row_offset }) => {
                     if let Some(metrics) = self.hits.navigator_scroll_metrics {
                         let offset = crate::ui::scrollbar_offset_from_drag_row(
@@ -1414,6 +1430,7 @@ impl ClientShellState {
                     }
                     ClientChromeDrag::WorkspaceScrollbar { .. }
                     | ClientChromeDrag::AgentScrollbar { .. }
+                    | ClientChromeDrag::CoreBackgroundScrollbar { .. }
                     | ClientChromeDrag::HelpScrollbar { .. }
                     | ClientChromeDrag::NavigatorScrollbar { .. }
                     | ClientChromeDrag::ProductAnnouncementScrollbar { .. }
@@ -1959,6 +1976,25 @@ impl ClientShellState {
                     outcome,
                 );
             }
+            MouseEventKind::ScrollUp if super::contains(self.hits.core_background_body, point) => {
+                let next = self.core_background_scroll.saturating_sub(1);
+                if next != self.core_background_scroll {
+                    self.core_background_scroll = next;
+                    outcome.repaint = true;
+                }
+            }
+            MouseEventKind::ScrollDown
+                if super::contains(self.hits.core_background_body, point) =>
+            {
+                let next = self
+                    .core_background_scroll
+                    .saturating_add(1)
+                    .min(self.hits.core_background_max_scroll);
+                if next != self.core_background_scroll {
+                    self.core_background_scroll = next;
+                    outcome.repaint = true;
+                }
+            }
             MouseEventKind::ScrollUp if super::contains(self.hits.agent_body, point) => {
                 let next = self.agent_scroll.saturating_sub(1);
                 if next != self.agent_scroll {
@@ -2080,6 +2116,30 @@ impl ClientShellState {
                             let next = metrics.max_offset_from_bottom.saturating_sub(offset);
                             if next != self.agent_scroll {
                                 self.agent_scroll = next;
+                                outcome.repaint = true;
+                            }
+                        }
+                    }
+                    return;
+                }
+                if super::contains(self.hits.core_background_scrollbar, point) {
+                    if let Some(metrics) = self.hits.core_background_scroll_metrics {
+                        if let Some(grab_row_offset) = crate::ui::scrollbar_thumb_grab_offset(
+                            metrics,
+                            self.hits.core_background_scrollbar,
+                            mouse.row,
+                        ) {
+                            self.chrome_drag =
+                                Some(ClientChromeDrag::CoreBackgroundScrollbar { grab_row_offset });
+                        } else {
+                            let offset = crate::ui::scrollbar_offset_from_row(
+                                metrics,
+                                self.hits.core_background_scrollbar,
+                                mouse.row,
+                            );
+                            let next = metrics.max_offset_from_bottom.saturating_sub(offset);
+                            if next != self.core_background_scroll {
+                                self.core_background_scroll = next;
                                 outcome.repaint = true;
                             }
                         }

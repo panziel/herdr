@@ -104,6 +104,10 @@ pub(super) struct ShellHitMap {
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) core_machines: Vec<(Rect, String, bool)>,
     pub(super) core_background_terminals: Vec<(Rect, String)>,
+    pub(super) core_background_body: Rect,
+    pub(super) core_background_scrollbar: Rect,
+    pub(super) core_background_scroll_metrics: Option<crate::pane::ScrollMetrics>,
+    pub(super) core_background_max_scroll: usize,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -206,6 +210,9 @@ pub(super) enum ClientChromeDrag {
         grab_row_offset: u16,
     },
     AgentScrollbar {
+        grab_row_offset: u16,
+    },
+    CoreBackgroundScrollbar {
         grab_row_offset: u16,
     },
     HelpScrollbar {
@@ -927,6 +934,7 @@ pub(crate) struct ClientShellState {
     pub(super) remote_collapsed_groups: HashMap<ClientEndpointId, HashSet<String>>,
     pub(super) workspace_scroll: usize,
     pub(super) agent_scroll: usize,
+    pub(super) core_background_scroll: usize,
     pub(super) pending_agent_reveal: Option<(ClientEndpointId, String)>,
     pub(super) tab_scroll: usize,
     pub(super) mobile_switcher_scroll: usize,
@@ -1105,6 +1113,7 @@ impl ClientShellState {
             remote_collapsed_groups,
             workspace_scroll: 0,
             agent_scroll: 0,
+            core_background_scroll: 0,
             pending_agent_reveal: None,
             tab_scroll: 0,
             mobile_switcher_scroll: 0,

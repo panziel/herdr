@@ -241,6 +241,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) remote_collapsed_groups: &'a HashMap<ClientEndpointId, HashSet<String>>,
     pub(super) workspace_scroll: &'a mut usize,
     pub(super) agent_scroll: &'a mut usize,
+    pub(super) core_background_scroll: &'a mut usize,
     pub(super) tab_scroll: &'a mut usize,
     pub(super) reveal_focused_workspace: &'a mut bool,
     pub(super) reveal_focused_tab: &'a mut bool,
@@ -339,6 +340,10 @@ pub(super) fn render_shell(
         hits.endpoint_agents.clear();
         hits.core_machines.clear();
         hits.core_background_terminals.clear();
+        hits.core_background_body = Rect::default();
+        hits.core_background_scrollbar = Rect::default();
+        hits.core_background_scroll_metrics = None;
+        hits.core_background_max_scroll = 0;
         hits.tab_scroll_left = Rect::default();
         hits.tab_scroll_right = Rect::default();
         hits.new_tab = Rect::default();
