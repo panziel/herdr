@@ -51,6 +51,8 @@ pub struct EndpointCoreBackgroundTerminal {
     pub status: crate::api::schema::AgentStatus,
     #[serde(default)]
     pub parent: Option<String>,
+    #[serde(default)]
+    pub peeking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,6 +543,7 @@ mod tests {
                 machine: Some("box".into()),
                 status: crate::api::schema::AgentStatus::Working,
                 parent: Some("t1".into()),
+                peeking: true,
             }],
             machines: vec![EndpointCoreMachine {
                 name: "box".into(),

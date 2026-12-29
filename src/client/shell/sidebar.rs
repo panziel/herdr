@@ -642,6 +642,9 @@ fn render_core_background_terminals_section(
     let max_rows = usize::from(area.height.saturating_sub(1));
     for (idx, term) in terminals.iter().take(max_rows).enumerate() {
         let rect = Rect::new(area.x, area.y + 1 + idx as u16, area.width, 1);
+        if term.peeking {
+            buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+        }
         put_text(
             buffer,
             rect.x + 1,
@@ -661,14 +664,23 @@ fn render_core_background_terminals_section(
             rect.y,
             label_width,
             &display,
-            Style::default().fg(palette.subtext0),
+            Style::default().fg(if term.peeking {
+                palette.text
+            } else {
+                palette.subtext0
+            }),
         );
+        let (action_label, action_color) = if term.peeking {
+            ("hide", palette.accent)
+        } else {
+            ("peek", palette.overlay0)
+        };
         put_right_text(
             buffer,
             rect,
             rect.y,
-            "peek",
-            Style::default().fg(palette.overlay0),
+            action_label,
+            Style::default().fg(action_color),
         );
         hits.core_background_terminals
             .push((rect, term.address.clone()));
@@ -1155,14 +1167,26 @@ mod core_sidebar_tests {
         assert_eq!(hits.core_machines[1].1, "dev");
         assert!(!hits.core_machines[1].2);
 
-        let bg = vec![crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
-            address: "prod/t9".into(),
-            label: "worker".into(),
-            cwd: "/srv".into(),
-            machine: Some("prod".into()),
-            status: crate::api::schema::AgentStatus::Blocked,
-            parent: Some("t1".into()),
-        }];
+        let bg = vec![
+            crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                address: "prod/t9".into(),
+                label: "worker".into(),
+                cwd: "/srv".into(),
+                machine: Some("prod".into()),
+                status: crate::api::schema::AgentStatus::Blocked,
+                parent: Some("t1".into()),
+                peeking: false,
+            },
+            crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+                address: "t10".into(),
+                label: "preview".into(),
+                cwd: "/tmp".into(),
+                machine: None,
+                status: crate::api::schema::AgentStatus::Idle,
+                parent: None,
+                peeking: true,
+            },
+        ];
         render_core_background_terminals_section(
             &mut buffer,
             Rect::new(0, 3, 28, 3),
@@ -1170,17 +1194,20 @@ mod core_sidebar_tests {
             &config,
             &mut hits,
         );
-        assert_eq!(hits.core_background_terminals.len(), 1);
+        assert_eq!(hits.core_background_terminals.len(), 2);
         assert_eq!(hits.core_background_terminals[0].1, "prod/t9");
+        assert_eq!(hits.core_background_terminals[1].1, "t10");
         let rendered: String = (0..6)
             .map(|y| (0..28).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Machines"));
         assert!(rendered.contains("prod"));
-        assert!(rendered.contains("Background (1)"));
+        assert!(rendered.contains("Background (2)"));
         assert!(rendered.contains("prod/worker"));
         assert!(rendered.contains("peek"));
+        assert!(rendered.contains("preview"));
+        assert!(rendered.contains("hide"));
     }
 
     #[test]
@@ -1198,6 +1225,7 @@ mod core_sidebar_tests {
                 machine: None,
                 status: crate::api::schema::AgentStatus::Working,
                 parent: None,
+                peeking: false,
             }],
             machines: vec![],
         };

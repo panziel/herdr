@@ -247,6 +247,18 @@ impl Drop for InProcessCoreRuntime {
     }
 }
 
+pub(crate) fn is_unpinned_floating_pane(app: &App, pane_id: PaneId) -> bool {
+    app.state.workspaces.iter().any(|ws| {
+        ws.find_tab_index_for_pane(pane_id).is_some_and(|tab_idx| {
+            ws.tabs[tab_idx]
+                .floating
+                .panes()
+                .iter()
+                .any(|pane| pane.id == pane_id && !pane.pinned)
+        })
+    })
+}
+
 impl InProcessCoreRuntime {
     pub(crate) fn core_state_generation(&self) -> u64 {
         self.core_state_generation
@@ -288,11 +300,15 @@ impl InProcessCoreRuntime {
                 temporary: m.temporary,
             })
             .collect();
+        let peeking_address = self
+            .peek_pane
+            .filter(|pane_id| is_unpinned_floating_pane(app, *pane_id))
+            .and_then(|pane_id| self.bridge.address_for_pane(pane_id));
         let state = crate::protocol::endpoint::EndpointCoreState {
             boot_id: boot_id.to_owned(),
             revision,
             focused_remote_terminal,
-            background_terminals: self.bridge.background_terminals(app),
+            background_terminals: self.bridge.background_terminals(app, peeking_address),
             machines,
         };
         self.cached_core_state = Some((self.core_state_generation, Arc::new(state.clone())));

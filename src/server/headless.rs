@@ -315,18 +315,6 @@ fn spawn_windows_client_accept_thread(
     })
 }
 
-fn is_unpinned_floating_pane(app: &crate::app::App, pane_id: crate::layout::PaneId) -> bool {
-    app.state.workspaces.iter().any(|ws| {
-        ws.find_tab_index_for_pane(pane_id).is_some_and(|tab_idx| {
-            ws.tabs[tab_idx]
-                .floating
-                .panes()
-                .iter()
-                .any(|pane| pane.id == pane_id && !pane.pinned)
-        })
-    })
-}
-
 impl HeadlessServer {
     /// Creates and starts the headless server.
     ///
@@ -560,7 +548,7 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
             }
-            if let Some(core_rt) = self.core_runtime.as_mut() {
+            if let Some(mut core_rt) = self.core_runtime.take() {
                 if !self.clients.is_empty() {
                     core_rt.ever_had_client = true;
                     core_rt.initial_attach_deadline = None;
@@ -577,6 +565,7 @@ impl HeadlessServer {
                             "no core TUI client attached before timeout; shutting down core host"
                         );
                     }
+                    self.core_runtime = Some(core_rt);
                     self.should_quit.store(true, Ordering::Release);
                     continue;
                 }
@@ -587,6 +576,10 @@ impl HeadlessServer {
                     core_rt.schedule_layout_save();
                 }
                 core_rt.sync_focus(&self.app);
+                if self.reconcile_peek_pane(&mut core_rt) {
+                    needs_render = true;
+                    needs_full_render = true;
+                }
                 core_rt.flush_where_labels_if_dirty(&self.app);
                 if core_rt
                     .layout_save_deadline
@@ -594,6 +587,7 @@ impl HeadlessServer {
                 {
                     core_rt.enqueue_layout_save(&self.app);
                 }
+                self.core_runtime = Some(core_rt);
             }
             if self.should_quit.load(Ordering::Acquire) {
                 continue;
@@ -1585,7 +1579,43 @@ impl HeadlessServer {
             EndpointCoreAction::PeekTerminal { address } => {
                 let focus_before = self.shell_focus_targets();
                 let focused_tabs_before = self.focused_shell_tabs();
-                if crate::tui_control::focus_existing_terminal_pane(
+                if let Some(peek_pane) = core_rt.peek_pane.filter(|pid| {
+                    core_rt.bridge.address_for_pane(*pid) == Some(address.as_str())
+                        && crate::core_tui::is_unpinned_floating_pane(&self.app, *pid)
+                }) {
+                    // 再次左键点击正在预览的 Background 条目，直接将其收起回游离态。
+                    core_rt.peek_pane = None;
+                    match crate::tui_control::park_pane_by_id(
+                        &mut self.app,
+                        &mut core_rt.bridge,
+                        peek_pane,
+                    ) {
+                        Ok(parked_addr) => {
+                            info!(
+                                pane = peek_pane.raw(),
+                                terminal = ?parked_addr,
+                                "再次点击预览条目，已收起预览浮窗"
+                            );
+                            self.sync_shell_clients_after_core_change(
+                                false,
+                                true,
+                                focus_before,
+                                &focused_tabs_before,
+                            );
+                            core_rt.where_sync_dirty = true;
+                            core_rt.mark_core_state_dirty();
+                            core_rt.schedule_layout_save();
+                            changed = true;
+                        }
+                        Err(err) => {
+                            warn!(
+                                pane = peek_pane.raw(),
+                                error = %err,
+                                "收起预览浮窗失败"
+                            );
+                        }
+                    }
+                } else if crate::tui_control::focus_existing_terminal_pane(
                     &mut self.app,
                     &core_rt.bridge,
                     &address,
@@ -1659,6 +1689,11 @@ impl HeadlessServer {
                 )
                 .is_some()
                 {
+                    if core_rt.peek_pane.is_some_and(|pid| {
+                        core_rt.bridge.address_for_pane(pid) == Some(address.as_str())
+                    }) {
+                        core_rt.peek_pane = None;
+                    }
                     self.sync_shell_clients_after_core_change(
                         true,
                         false,
@@ -2484,6 +2519,58 @@ impl HeadlessServer {
     }
 
     /// Handles a server event. Returns true if the event requires a re-render.
+    /// 维护预览槽不变量：`peek_pane` 必须既是当前焦点窗格又是未置顶浮窗。
+    /// 若已置顶、已嵌入平铺布局或已关闭，则释放预览槽并刷新 Background 列表（使其转正消失）；
+    /// 若失焦且仍为未置顶浮窗，则自动退回后台游离态。
+    fn reconcile_peek_pane(&mut self, core_rt: &mut crate::core_tui::InProcessCoreRuntime) -> bool {
+        let Some(peek_pane) = core_rt.peek_pane else {
+            return false;
+        };
+        if !crate::core_tui::is_unpinned_floating_pane(&self.app, peek_pane) {
+            core_rt.peek_pane = None;
+            core_rt.mark_core_state_dirty();
+            return true;
+        }
+        let current_focus = self
+            .app
+            .state
+            .active
+            .and_then(|ws_idx| self.app.state.workspaces.get(ws_idx)?.focused_pane_id());
+        if current_focus == Some(peek_pane) {
+            return false;
+        }
+        core_rt.peek_pane = None;
+        let focus_before = self.shell_focus_targets();
+        let focused_tabs_before = self.focused_shell_tabs();
+        match crate::tui_control::park_pane_by_id(&mut self.app, &mut core_rt.bridge, peek_pane) {
+            Ok(addr) => {
+                info!(
+                    pane = peek_pane.raw(),
+                    terminal = ?addr,
+                    "预览浮窗失焦，已自动退回后台游离态"
+                );
+                self.sync_shell_clients_after_core_change(
+                    false,
+                    true,
+                    focus_before,
+                    &focused_tabs_before,
+                );
+                core_rt.where_sync_dirty = true;
+                core_rt.mark_core_state_dirty();
+                core_rt.schedule_layout_save();
+                true
+            }
+            Err(err) => {
+                warn!(
+                    pane = peek_pane.raw(),
+                    error = %err,
+                    "预览浮窗失焦自动退回后台游离态失败"
+                );
+                false
+            }
+        }
+    }
+
     fn complete_core_prepared_attach(
         &mut self,
         pane_id: crate::layout::PaneId,
@@ -2518,7 +2605,7 @@ impl HeadlessServer {
                     {
                         if let Some(prev_peek) = core_rt.peek_pane.take() {
                             if prev_peek != pane_id
-                                && is_unpinned_floating_pane(&self.app, prev_peek)
+                                && crate::core_tui::is_unpinned_floating_pane(&self.app, prev_peek)
                             {
                                 match crate::tui_control::park_pane_by_id(
                                     &mut self.app,

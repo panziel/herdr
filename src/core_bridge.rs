@@ -382,6 +382,7 @@ impl CoreBridge {
     pub(crate) fn background_terminals(
         &self,
         app: &crate::app::App,
+        peeking_address: Option<&str>,
     ) -> Vec<crate::protocol::endpoint::EndpointCoreBackgroundTerminal> {
         let mut bound = std::collections::HashSet::new();
         for ws in &app.state.workspaces {
@@ -400,8 +401,13 @@ impl CoreBridge {
         let mut items: Vec<_> = self
             .known_terminals
             .values()
-            .filter(|rec| rec.is_live() && !bound.contains(rec.address.as_str()))
+            .filter(|rec| {
+                rec.is_live()
+                    && (!bound.contains(rec.address.as_str())
+                        || peeking_address == Some(rec.address.as_str()))
+            })
             .map(|rec| {
+                let peeking = peeking_address == Some(rec.address.as_str());
                 let machine = rec
                     .address
                     .split_once('/')
@@ -427,6 +433,7 @@ impl CoreBridge {
                     machine,
                     status,
                     parent: rec.parent.clone(),
+                    peeking,
                 }
             })
             .collect();
@@ -1200,15 +1207,24 @@ mod tests {
             api_rx,
             crate::api::EventHub::default(),
         );
-        let bg = bridge.background_terminals(&app);
+        let bg = bridge.background_terminals(&app, None);
         assert_eq!(bg.len(), 2);
         assert_eq!(bg[0].address, "box/t2");
         assert_eq!(bg[0].machine.as_deref(), Some("box"));
         assert_eq!(bg[0].label, "worker");
         assert_eq!(bg[0].status, crate::api::schema::AgentStatus::Blocked);
+        assert!(!bg[0].peeking);
         assert_eq!(bg[1].address, "t1");
         assert_eq!(bg[1].label, "idle-term");
         assert_eq!(bg[1].status, crate::api::schema::AgentStatus::Idle);
+        assert!(!bg[1].peeking);
+        let bg_peek = bridge.background_terminals(&app, Some("t1"));
+        assert!(bg_peek
+            .iter()
+            .any(|item| item.address == "t1" && item.peeking));
+        assert!(bg_peek
+            .iter()
+            .any(|item| item.address == "box/t2" && !item.peeking));
         client.shutdown().await;
     }
 }
