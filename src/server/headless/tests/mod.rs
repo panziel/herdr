@@ -8430,3 +8430,55 @@ fn no_handle_internal_event_bypass_in_module() {
         bypass_lines.join("\n  ")
     );
 }
+
+#[test]
+fn closed_api_channel_does_not_busy_spin_server_loop() {
+    let mut server = test_headless_server();
+    // 确认 api_rx 已关闭，与 core-host 丢弃 _api_tx 的场景一致。
+    assert!(server.app.api_rx.is_closed());
+    let server_stop = server.server_stop.clone();
+    let quit_tx = server.server_event_tx.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        server_stop.request(ShutdownReason::ApiStop { caller: None });
+        let _ = quit_tx.try_send(ServerEvent::QuitSignal);
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime");
+
+    #[cfg(target_os = "linux")]
+    let thread_cpu_ms = || -> u64 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+        assert_eq!(rc, 0, "getrusage(RUSAGE_THREAD) failed");
+        let usage = unsafe { usage.assume_init() };
+        let user_ms =
+            (usage.ru_utime.tv_sec as u64) * 1000 + (usage.ru_utime.tv_usec as u64) / 1000;
+        let sys_ms = (usage.ru_stime.tv_sec as u64) * 1000 + (usage.ru_stime.tv_usec as u64) / 1000;
+        user_ms + sys_ms
+    };
+
+    #[cfg(target_os = "linux")]
+    let cpu_before = thread_cpu_ms();
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), server.run())
+            .await
+            .expect("server loop stops promptly after QuitSignal")
+            .expect("server loop exits cleanly");
+    });
+
+    #[cfg(target_os = "linux")]
+    {
+        let cpu_used_ms = thread_cpu_ms().saturating_sub(cpu_before);
+        assert!(
+            cpu_used_ms < 80,
+            "closed api_rx must not busy-spin HeadlessServer::run (used {cpu_used_ms}ms CPU in ~250ms)"
+        );
+    }
+
+    stopper.join().expect("stopper thread");
+}

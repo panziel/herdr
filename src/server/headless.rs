@@ -473,6 +473,7 @@ impl HeadlessServer {
         let mut needs_render = true;
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
+        let mut api_rx_closed = false;
 
         loop {
             crate::render_prof::event("loop.tick");
@@ -731,9 +732,12 @@ impl HeadlessServer {
                 let core_rt = self.core_runtime.as_mut();
                 match core_rt {
                     Some(rt) => tokio::select! {
-                        maybe_api = self.app.api_rx.recv() => match maybe_api {
+                        maybe_api = self.app.api_rx.recv(), if !api_rx_closed => match maybe_api {
                             Some(msg) => LoopEvent::Api(Box::new(msg)),
-                            None => LoopEvent::Timer,
+                            None => {
+                                api_rx_closed = true;
+                                LoopEvent::Timer
+                            }
                         },
                         maybe_ev = self.app.event_rx.recv() => match maybe_ev {
                             Some(ev) => LoopEvent::Internal(ev),
@@ -781,9 +785,12 @@ impl HeadlessServer {
                         _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                     },
                     None => tokio::select! {
-                        maybe_api = self.app.api_rx.recv() => match maybe_api {
+                        maybe_api = self.app.api_rx.recv(), if !api_rx_closed => match maybe_api {
                             Some(msg) => LoopEvent::Api(Box::new(msg)),
-                            None => LoopEvent::Timer,
+                            None => {
+                                api_rx_closed = true;
+                                LoopEvent::Timer
+                            }
                         },
                         maybe_ev = self.app.event_rx.recv() => match maybe_ev {
                             Some(ev) => LoopEvent::Internal(ev),
@@ -1086,6 +1093,18 @@ impl HeadlessServer {
         }
     }
 
+    fn sync_herdr_core_host_cell_size(&self, cell_size: crate::kitty_graphics::HostCellSize) {
+        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
+            if backend.set_host_cell_size(cell_size.width_px, cell_size.height_px)
+                && cell_size.is_known()
+            {
+                for runtime in self.app.terminal_runtimes.values() {
+                    runtime.update_host_cell_size(cell_size.width_px, cell_size.height_px);
+                }
+            }
+        }
+    }
+
     fn sync_runtime_view_geometry(&mut self) {
         crate::ui::compute_view_without_resizing_panes(
             &mut self.app.state,
@@ -1138,9 +1157,7 @@ impl HeadlessServer {
         self.sync_runtime_view_geometry();
         self.app.state.outer_terminal_focus = outer_terminal_focus;
         self.app.state.host_cell_size = host_cell_size;
-        if let Some(backend) = crate::terminal::active_herdr_core_backend() {
-            backend.set_host_cell_size(host_cell_size.width_px, host_cell_size.height_px);
-        }
+        self.sync_herdr_core_host_cell_size(host_cell_size);
         let server_keybindings = self.server_keybindings.clone();
         apply_keybindings(&mut self.app, &server_keybindings);
         self.sync_visible_server_config_diagnostic(false);
@@ -2897,15 +2914,18 @@ impl HeadlessServer {
                 };
                 if observed.is_known() {
                     client.cell_size = observed;
-                    if let Some(backend) = crate::terminal::active_herdr_core_backend() {
-                        backend.set_host_cell_size(observed.width_px, observed.height_px);
-                    }
                 }
                 client.pixel_mouse = pixel_mouse && observed.is_known();
                 if !client.shell_surface_active {
+                    if observed.is_known() {
+                        self.sync_herdr_core_host_cell_size(observed);
+                    }
                     return false;
                 }
                 client.request_repaint();
+                if observed.is_known() {
+                    self.sync_herdr_core_host_cell_size(observed);
+                }
                 self.promote_client_to_foreground(client_id);
                 self.resize_shell_tab_if_controller(client_id, true);
                 true

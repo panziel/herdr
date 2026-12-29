@@ -42,6 +42,10 @@ pub(super) enum HerdrCoreIoCommand {
         cell_height_px: u32,
         terminal_responses: Vec<Bytes>,
     },
+    UpdateCellSize {
+        cell_width_px: u32,
+        cell_height_px: u32,
+    },
     Focus(bool),
     Shutdown {
         kill_remote: bool,
@@ -68,6 +72,7 @@ pub(super) struct HerdrCorePumpContext {
     pub(super) child_pid: Arc<AtomicU32>,
     pub(super) reported_cwd: Arc<Mutex<Option<PathBuf>>>,
     pub(super) remote_cwd: Arc<Mutex<Option<PathBuf>>>,
+    pub(super) initial_cell_px: (u32, u32),
     pub(super) content_seq: Arc<AtomicU64>,
     pub(super) content_write_lock: Arc<Mutex<()>>,
     pub(super) detection_content_seq: Arc<AtomicU64>,
@@ -171,6 +176,15 @@ impl HerdrCorePaneIo {
         });
     }
 
+    pub(super) fn update_cell_size(&self, cell_width_px: u32, cell_height_px: u32) {
+        if cell_width_px > 0 && cell_height_px > 0 {
+            let _ = self.control_tx.send(HerdrCoreIoCommand::UpdateCellSize {
+                cell_width_px,
+                cell_height_px,
+            });
+        }
+    }
+
     pub(super) fn set_focus(&self, focused: bool) {
         let _ = self.control_tx.send(HerdrCoreIoCommand::Focus(focused));
     }
@@ -250,7 +264,7 @@ async fn run_pump(
         agent_detection: ctx.agent_detection,
     };
 
-    let mut cell_px: (u32, u32) = (0, 0);
+    let mut cell_px: (u32, u32) = ctx.initial_cell_px;
 
     loop {
         tokio::select! {
@@ -282,14 +296,24 @@ async fn run_pump(
                         }
                     }
                     StreamEvent::SizeControl { cols, rows, leads } => {
-                        size_leads.store(leads, Ordering::Release);
+                        let was_leader = size_leads.swap(leads, Ordering::AcqRel);
                         if !leads && cols > 0 && rows > 0 {
-                            apply_remote_resize(&ctx, cols, rows, cell_px, &remote_size_dirty);
+                            let [cw, ch] = resolved_cell_px(cell_px).unwrap_or([0, 0]);
+                            apply_remote_resize(&ctx, cols, rows, (cw, ch), &remote_size_dirty);
+                        } else if leads {
+                            send_cell_facts_if_known(&ctx, cell_px);
+                            if !was_leader {
+                                remote_size_dirty.store(true, Ordering::Release);
+                                if ctx.render_dirty.request_pty(ctx.pane_id) {
+                                    ctx.render_notify.notify_one();
+                                }
+                            }
                         }
                     }
                     StreamEvent::Resize { cols, rows } => {
                         if !size_leads.load(Ordering::Acquire) && cols > 0 && rows > 0 {
-                            apply_remote_resize(&ctx, cols, rows, cell_px, &remote_size_dirty);
+                            let [cw, ch] = resolved_cell_px(cell_px).unwrap_or([0, 0]);
+                            apply_remote_resize(&ctx, cols, rows, (cw, ch), &remote_size_dirty);
                         }
                     }
                     StreamEvent::Closed(reason) => {
@@ -349,6 +373,15 @@ async fn run_pump(
                         .await;
                         let _ = reply.send(outcome);
                     }
+                    HerdrCoreIoCommand::UpdateCellSize {
+                        cell_width_px,
+                        cell_height_px,
+                    } => {
+                        if cell_width_px > 0 && cell_height_px > 0 {
+                            cell_px = (cell_width_px, cell_height_px);
+                            send_cell_facts_if_known(&ctx, cell_px);
+                        }
+                    }
                     HerdrCoreIoCommand::Resize {
                         cols,
                         rows,
@@ -356,7 +389,9 @@ async fn run_pump(
                         cell_height_px,
                         terminal_responses,
                     } => {
-                        cell_px = (cell_width_px, cell_height_px);
+                        if cell_width_px > 0 && cell_height_px > 0 {
+                            cell_px = (cell_width_px, cell_height_px);
+                        }
                         for resp in terminal_responses {
                             if let Err(err) = ctx.stream.send_automatic_input(&resp) {
                                 warn!(
@@ -376,20 +411,9 @@ async fn run_pump(
                                     "发送 RESIZE 到 herdr-core 失败"
                                 );
                             }
-                            if cell_width_px > 0 && cell_height_px > 0 {
-                                let facts = DisplayFacts {
-                                    cell: Some([cell_width_px, cell_height_px]),
-                                    ..Default::default()
-                                };
-                                if let Err(err) = ctx.stream.send_facts(&facts) {
-                                    warn!(
-                                        pane = ctx.pane_id.raw(),
-                                        address = %ctx.address,
-                                        error = %err,
-                                        "发送 FACTS 到 herdr-core 失败"
-                                    );
-                                }
-                            }
+                            send_cell_facts_if_known(&ctx, cell_px);
+                        } else if cell_width_px > 0 && cell_height_px > 0 {
+                            send_cell_facts_if_known(&ctx, cell_px);
                         }
                     }
                     HerdrCoreIoCommand::Focus(focused) => {
@@ -400,6 +424,9 @@ async fn run_pump(
                                 error = %err,
                                 "发送 FOCUS 到 herdr-core 失败"
                             );
+                        }
+                        if focused {
+                            send_cell_facts_if_known(&ctx, cell_px);
                         }
                     }
                     HerdrCoreIoCommand::Shutdown { kill_remote } => {
@@ -418,6 +445,31 @@ async fn run_pump(
                     }
                 }
             }
+        }
+    }
+}
+
+fn resolved_cell_px(cell_px: (u32, u32)) -> Option<[u32; 2]> {
+    if cell_px.0 > 0 && cell_px.1 > 0 {
+        Some([cell_px.0, cell_px.1])
+    } else {
+        crate::terminal::active_host_cell_size()
+    }
+}
+
+fn send_cell_facts_if_known(ctx: &HerdrCorePumpContext, cell_px: (u32, u32)) {
+    if let Some(cell) = resolved_cell_px(cell_px) {
+        let facts = DisplayFacts {
+            cell: Some(cell),
+            ..Default::default()
+        };
+        if let Err(err) = ctx.stream.send_facts(&facts) {
+            warn!(
+                pane = ctx.pane_id.raw(),
+                address = %ctx.address,
+                error = %err,
+                "发送 FACTS 到 herdr-core 失败"
+            );
         }
     }
 }
@@ -708,6 +760,7 @@ mod tests {
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             remote_cwd: Arc::new(Mutex::new(None)),
+            initial_cell_px: (0, 0),
             content_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
@@ -963,6 +1016,263 @@ mod tests {
         assert_eq!(runtime.terminal.dimensions(), Some((80, 24)));
         // 脏标消费后再次调用同尺寸走无锁短路。
         assert!(!runtime.io.take_remote_resize_dirty());
+
+        drop(runtime);
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_leader_resize_sends_facts_without_resize_and_keeps_remote_grid() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sbr = BufReader::new(sr);
+
+        let (seen_resize_tx, mut seen_resize_rx) = mpsc::channel::<(u16, u16)>(4);
+        let (seen_facts_tx, mut seen_facts_rx) = mpsc::channel::<Value>(4);
+        let server = tokio::spawn(async move {
+            let mut hello_line = String::new();
+            sbr.read_line(&mut hello_line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&hello_line).unwrap();
+            let mut hello_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "test",
+                    "core": { "id": "c1", "name": "test" },
+                    "framed": true,
+                    "methods": [],
+                    "features": [FEATURE_SIZE_CONTROL]
+                }
+            }))
+            .unwrap();
+            hello_resp.push(b'\n');
+            sw.write_all(&hello_resp).await.unwrap();
+            sw.flush().await.unwrap();
+
+            let attach_frame = wire::read_frame(&mut sbr).await.unwrap().unwrap();
+            let attach_req: Value = serde_json::from_slice(&attach_frame.payload).unwrap();
+            let attach_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": attach_req["id"],
+                "result": {
+                    "channel": 8,
+                    "automatic_input": false,
+                    "size_control": true,
+                    "terminal": { "address": "t1", "state": "live", "cols": 80, "rows": 24 }
+                }
+            }))
+            .unwrap();
+            sw.write_all(&encode_frame(0, FrameKind::DATA, &attach_resp).unwrap())
+                .await
+                .unwrap();
+            sw.write_all(&encode_frame(8, FrameKind::SIZE_CONTROL, &[120, 0, 36, 0, 0]).unwrap())
+                .await
+                .unwrap();
+            sw.flush().await.unwrap();
+
+            while let Ok(Some(frame)) = wire::read_frame(&mut sbr).await {
+                if frame.channel == 8 && frame.kind == FrameKind::Resize {
+                    if let Ok(size) = wire::decode_resize(&frame.payload) {
+                        let _ = seen_resize_tx.send(size).await;
+                    }
+                } else if frame.channel == 8 && frame.kind == FrameKind::Facts {
+                    if let Ok(facts) = serde_json::from_slice::<Value>(&frame.payload) {
+                        let _ = seen_facts_tx.send(facts).await;
+                    }
+                }
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = HerdrCoreClient::connect_io(cr, cw, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let stream = client
+            .terminal_attach(AttachParams::new("t1", 80, 24))
+            .await
+            .unwrap();
+        let (events, _events_rx) = mpsc::channel(8);
+        let render_notify = Arc::new(Notify::new());
+        let render_dirty = Arc::new(RenderSignal::new());
+        let runtime = PaneRuntime::from_herdr_core_stream(
+            PaneId::from_raw(11),
+            client.clone(),
+            stream,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            render_notify.clone(),
+            render_dirty,
+            AgentDetection::Disabled,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), render_notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(runtime.terminal.dimensions(), Some((120, 36)));
+
+        runtime.resize(40, 130, 16, 36);
+        let facts = tokio::time::timeout(Duration::from_secs(2), seen_facts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts, json!({ "cell": [16, 36] }));
+        assert_eq!(runtime.terminal.dimensions(), Some((120, 36)));
+        assert_eq!(runtime.current_size(), (24, 80));
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(120), seen_resize_rx.recv()).await;
+        assert!(unexpected.is_err(), "非 leader 不应向 core 回发 RESIZE 帧");
+
+        drop(runtime);
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn regaining_leader_and_focus_resend_cell_facts() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sbr = BufReader::new(sr);
+        let (lead_tx, lead_rx) = tokio::sync::oneshot::channel::<()>();
+        let (seen_facts_tx, mut seen_facts_rx) = mpsc::channel::<Value>(8);
+        let (seen_focus_tx, mut seen_focus_rx) = mpsc::channel::<bool>(4);
+
+        let server = tokio::spawn(async move {
+            let mut hello_line = String::new();
+            sbr.read_line(&mut hello_line).await.unwrap();
+            let hello_req: Value = serde_json::from_str(&hello_line).unwrap();
+            let mut hello_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": hello_req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "test",
+                    "core": { "id": "c1", "name": "test" },
+                    "framed": true,
+                    "methods": [],
+                    "features": [FEATURE_SIZE_CONTROL]
+                }
+            }))
+            .unwrap();
+            hello_resp.push(b'\n');
+            sw.write_all(&hello_resp).await.unwrap();
+            sw.flush().await.unwrap();
+
+            let attach_frame = wire::read_frame(&mut sbr).await.unwrap().unwrap();
+            let attach_req: Value = serde_json::from_slice(&attach_frame.payload).unwrap();
+            let attach_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": attach_req["id"],
+                "result": {
+                    "channel": 9,
+                    "automatic_input": false,
+                    "size_control": true,
+                    "terminal": { "address": "t1", "state": "live", "cols": 80, "rows": 24 }
+                }
+            }))
+            .unwrap();
+            sw.write_all(&encode_frame(0, FrameKind::DATA, &attach_resp).unwrap())
+                .await
+                .unwrap();
+            sw.write_all(&encode_frame(9, FrameKind::SIZE_CONTROL, &[120, 0, 36, 0, 0]).unwrap())
+                .await
+                .unwrap();
+            sw.flush().await.unwrap();
+
+            let mut lead_rx = Some(lead_rx);
+            loop {
+                tokio::select! {
+                    maybe_lead = async {
+                        match lead_rx.as_mut() {
+                            Some(rx) => rx.await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        lead_rx = None;
+                        if maybe_lead.is_some() {
+                            sw.write_all(&encode_frame(9, FrameKind::SIZE_CONTROL, &[120, 0, 36, 0, 1]).unwrap())
+                                .await
+                                .unwrap();
+                            sw.flush().await.unwrap();
+                        }
+                    }
+                    frame = wire::read_frame(&mut sbr) => {
+                        let Ok(Some(frame)) = frame else { break };
+                        if frame.channel == 9 && frame.kind == FrameKind::Facts {
+                            if let Ok(facts) = serde_json::from_slice::<Value>(&frame.payload) {
+                                let _ = seen_facts_tx.send(facts).await;
+                            }
+                        } else if frame.channel == 9 && frame.kind == FrameKind::Focus {
+                            if let Some(&b) = frame.payload.first() {
+                                let _ = seen_focus_tx.send(b != 0).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = HerdrCoreClient::connect_io(cr, cw, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let stream = client
+            .terminal_attach(AttachParams::new("t1", 80, 24))
+            .await
+            .unwrap();
+        let (events, _events_rx) = mpsc::channel(8);
+        let render_notify = Arc::new(Notify::new());
+        let render_dirty = Arc::new(RenderSignal::new());
+        let runtime = PaneRuntime::from_herdr_core_stream(
+            PaneId::from_raw(12),
+            client.clone(),
+            stream,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            render_notify.clone(),
+            render_dirty,
+            AgentDetection::Disabled,
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), render_notify.notified())
+            .await
+            .unwrap();
+
+        // 先在非 leader 状态登记 cell 像素尺寸，会触发第一次 FACTS。
+        runtime.update_host_cell_size(16, 36);
+        let first = tokio::time::timeout(Duration::from_secs(2), seen_facts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, json!({ "cell": [16, 36] }));
+
+        // 恢复为 leader 后应再次补发 FACTS。
+        let _ = lead_tx.send(());
+        let second = tokio::time::timeout(Duration::from_secs(2), seen_facts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, json!({ "cell": [16, 36] }));
+
+        // set_herdr_core_focus(true) 应发送 FOCUS(true) 并补发 FACTS。
+        runtime.set_herdr_core_focus(true);
+        let focused = tokio::time::timeout(Duration::from_secs(2), seen_focus_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(focused);
+        let third = tokio::time::timeout(Duration::from_secs(2), seen_facts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third, json!({ "cell": [16, 36] }));
 
         drop(runtime);
         client.shutdown().await;

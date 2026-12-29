@@ -1812,6 +1812,12 @@ impl PaneRuntimeIo {
         }
     }
 
+    fn update_host_cell_size(&self, cell_width_px: u32, cell_height_px: u32) {
+        if let PaneRuntimeIo::HerdrCore(io) = self {
+            io.update_cell_size(cell_width_px, cell_height_px);
+        }
+    }
+
     #[cfg(unix)]
     fn nudge_child_redraw_after_handoff(
         &self,
@@ -2512,9 +2518,16 @@ impl PaneRuntime {
             (!cwd.is_empty()).then(|| std::path::PathBuf::from(cwd))
         };
 
+        let initial_cell_px =
+            crate::terminal::active_host_cell_size().map_or((0, 0), |[w, h]| (w, h));
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if initial_cell_px.0 > 0 && initial_cell_px.1 > 0 {
+            terminal
+                .resize(cols, rows, initial_cell_px.0, initial_cell_px.1)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
         if crate::kitty_graphics::is_enabled() {
             terminal
                 .enable_kitty_graphics()
@@ -2560,6 +2573,7 @@ impl PaneRuntime {
                 child_pid: child_pid.clone(),
                 reported_cwd: reported_cwd.clone(),
                 remote_cwd,
+                initial_cell_px,
                 content_seq: content_seq.clone(),
                 content_write_lock: content_write_lock.clone(),
                 detection_content_seq: detection_content_seq.clone(),
@@ -2600,7 +2614,7 @@ impl PaneRuntime {
             pane_id,
             terminal,
             io,
-            current_size: Cell::new((rows, cols, 0, 0)),
+            current_size: Cell::new((rows, cols, initial_cell_px.0, initial_cell_px.1)),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3839,6 +3853,7 @@ impl PaneRuntime {
     /// Resize if the dimensions actually changed.
     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
         if !self.io.allows_local_resize() {
+            self.update_host_cell_size(cell_width_px, cell_height_px);
             return;
         }
         let rows = rows.max(MIN_PANE_ROWS);
@@ -3867,6 +3882,30 @@ impl PaneRuntime {
             cell_height_px,
             terminal_responses,
         );
+    }
+
+    pub fn update_host_cell_size(&self, cell_width_px: u32, cell_height_px: u32) {
+        if cell_width_px == 0 || cell_height_px == 0 {
+            return;
+        }
+        let (cur_rows, cur_cols, cur_w, cur_h) = self.current_size.get();
+        if cur_w == cell_width_px && cur_h == cell_height_px {
+            return;
+        }
+        self.current_size
+            .set((cur_rows, cur_cols, cell_width_px, cell_height_px));
+        let _content_write_guard = match self.content_write_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.content_seq.fetch_add(1, Ordering::AcqRel);
+        let (actual_cols, actual_rows) = self.terminal.dimensions().unwrap_or((cur_cols, cur_rows));
+        let _ = self
+            .terminal
+            .resize(actual_rows, actual_cols, cell_width_px, cell_height_px);
+        self.content_seq.fetch_add(1, Ordering::Release);
+        drop(_content_write_guard);
+        self.io.update_host_cell_size(cell_width_px, cell_height_px);
     }
 
     #[cfg(unix)]

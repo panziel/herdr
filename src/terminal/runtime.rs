@@ -488,6 +488,10 @@ impl TerminalRuntime {
         self.0.resize(rows, cols, cell_width_px, cell_height_px);
     }
 
+    pub fn update_host_cell_size(&self, cell_width_px: u32, cell_height_px: u32) {
+        self.0.update_host_cell_size(cell_width_px, cell_height_px);
+    }
+
     #[cfg(unix)]
     pub fn nudge_child_redraw_after_handoff(&self) {
         self.0.nudge_child_redraw_after_handoff();

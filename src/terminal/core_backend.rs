@@ -63,13 +63,13 @@ impl HerdrCoreBackend {
         }
     }
 
-    pub(crate) fn set_host_cell_size(&self, width_px: u32, height_px: u32) {
+    pub(crate) fn set_host_cell_size(&self, width_px: u32, height_px: u32) -> bool {
         let packed = if width_px > 0 && height_px > 0 {
             (u64::from(width_px) << 32) | u64::from(height_px)
         } else {
             0
         };
-        self.host_cell_size.store(packed, Ordering::Release);
+        self.host_cell_size.swap(packed, Ordering::AcqRel) != packed
     }
 
     pub(crate) fn host_cell_size(&self) -> Option<[u32; 2]> {
@@ -273,7 +273,8 @@ mod tests {
         let _guard = install_herdr_core_backend(backend);
         assert_eq!(active_host_cell_size(), None);
         if let Some(active) = active_herdr_core_backend() {
-            active.set_host_cell_size(10, 20);
+            assert!(active.set_host_cell_size(10, 20));
+            assert!(!active.set_host_cell_size(10, 20));
         }
         assert_eq!(active_host_cell_size(), Some([10, 20]));
         let params = build_run_params(None, Vec::new(), None, &[], true, 24, 80, None);
