@@ -9181,3 +9181,83 @@ async fn core_peek_pane_auto_parks_on_focus_loss_unless_pinned_or_embedded() {
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn core_state_is_included_in_subsequent_snapshot_only_state_packets() {
+    let mut harness = FakeCoreTestHarness::new().await;
+    harness.register_live_terminal("t1");
+    let p1 = crate::layout::PaneId::alloc();
+    let payload1 = harness.make_attached_payload(p1, "t1").await;
+    harness
+        .server
+        .complete_core_prepared_attach(p1, "tab", false, Ok(payload1));
+
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    assert!(harness
+        .server
+        .handle_server_event(ServerEvent::ClientShellConnected {
+            surface_reuse: false,
+            surface_delta: false,
+            surface_scroll: false,
+            client_id: 1,
+            surface_cols: 80,
+            surface_rows: 23,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            direct_graphics: false,
+            endpoint_keybindings: false,
+            mouse_capture: true,
+            surface_active: true,
+            writer,
+        }));
+    while control_rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+
+    // 1. Park p1：触发核心状态更新并推送首份状态包。
+    let p1_public = harness
+        .server
+        .app
+        .public_pane_id(0, p1)
+        .expect("p1 public pane id");
+    assert!(harness.server.handle_client_shell_core_action(
+        1,
+        crate::protocol::endpoint::EndpointCoreAction::ParkPane { pane_id: p1_public },
+    ));
+    harness.server.render_and_stream();
+    let _first_bundle = control_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first state bundle after park");
+
+    // 2. 紧接着仅变更 snapshot（不改动 core_state_generation），再次渲染推送状态包。
+    // 由于 send_state 会整槽替换待发队列，第二份状态包也必须自包含最新 CoreState（含 t1）。
+    harness.server.app.state.workspaces[0].set_custom_name("renamed-after-park".into());
+    harness.server.render_and_stream();
+    let second_bundle = control_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("second state bundle after snapshot-only change");
+
+    let mut cursor = std::io::Cursor::new(second_bundle);
+    let mut found_core_state = None;
+    while (cursor.position() as usize) < cursor.get_ref().len() {
+        let msg: ServerMessage = protocol::read_message(&mut cursor, protocol::MAX_FRAME_SIZE)
+            .expect("decode framed server message");
+        if let ServerMessage::EndpointControl { kind, data } = msg {
+            if kind == crate::protocol::endpoint::CORE_STATE_KIND {
+                let decoded: crate::protocol::endpoint::EndpointCoreState =
+                    serde_json::from_str(&data).expect("decode EndpointCoreState");
+                found_core_state = Some(decoded);
+            }
+        }
+    }
+    let core_state = found_core_state.expect("snapshot-only send_state must retain CoreState");
+    assert!(
+        core_state
+            .background_terminals
+            .iter()
+            .any(|t| t.address == "t1"),
+        "合并覆盖后的状态包仍应包含退回后台的 t1: {:?}",
+        core_state.background_terminals
+    );
+
+    harness.shutdown().await;
+}

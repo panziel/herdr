@@ -1240,7 +1240,7 @@ impl ClientShellState {
         {
             if endpoint
                 .snapshot_generation
-                .is_some_and(|snap_gen| snap_gen != generation)
+                .is_some_and(|snap_gen| generation < snap_gen)
             {
                 return;
             }
@@ -1536,7 +1536,18 @@ impl ClientShellState {
             let preview = (self.mode == ClientShellMode::Navigate)
                 .then(|| self.navigate_workspace_id.take())
                 .flatten();
+            // 服务端握手时会先发送新 boot_id 的初始 CoreState 再发 Snapshot，重启重置时保留已匹配的 CoreState。
+            let matching_core_state = self
+                .core_state
+                .as_ref()
+                .filter(|(ep, gen, state)| {
+                    ep == &self.active_endpoint_id
+                        && generation.is_none_or(|snap_gen| snap_gen == *gen)
+                        && state.boot_id == snapshot.boot_id
+                })
+                .cloned();
             self.reset_endpoint_projection();
+            self.core_state = matching_core_state;
             self.navigate_workspace_id = preview;
         } else if let Some(previous) = self
             .snapshot

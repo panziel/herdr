@@ -680,7 +680,15 @@ impl HeadlessServer {
                         client.shell_projection_revision.saturating_add(1);
                     candidate.revision = client.shell_projection_revision;
                     completions.revision = candidate.revision;
-                    let core_state_framed = if let Some(mut cs) = candidate_core_state {
+                    // send_state 会整槽替换待发队列，core-host 模式下每次状态包都必须携带最新 CoreState，
+                    // 避免后续仅 snapshot 变更的推送覆盖尚未刷出的 CoreState 更新。
+                    let effective_core_state = candidate_core_state.or_else(|| {
+                        self.core_runtime
+                            .is_some()
+                            .then(|| client.shell_core_state.clone())
+                            .flatten()
+                    });
+                    let core_state_framed = if let Some(mut cs) = effective_core_state {
                         cs.revision = candidate.revision;
                         let framed = match crate::protocol::endpoint::core_state_message(&cs)
                             .map_err(std::io::Error::other)

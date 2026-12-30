@@ -278,14 +278,15 @@ impl EventLines {
             }
         }
 
-        // 仅在非 status 事件且包含完整快照特征字段时直接替换整条记录，避免增量事件抹掉既有字段。
-        let looks_like_full_snapshot = event_type != "status"
-            && (event_type == "created"
-                || (data.get("address").is_some()
-                    && data.get("state").is_some()
-                    && (data.get("created_ms").is_some()
-                        || data.get("argv").is_some()
-                        || data.get("cwd").is_some())));
+        // 仅在生命周期类事件且包含完整快照特征字段时直接替换整条记录，避免增量事件抹掉既有字段。
+        let looks_like_full_snapshot =
+            matches!(event_type, "created" | "updated" | "restarted" | "finished")
+                && (event_type == "created"
+                    || (data.get("address").is_some()
+                        && data.get("state").is_some()
+                        && (data.get("created_ms").is_some()
+                            || data.get("argv").is_some()
+                            || data.get("cwd").is_some())));
         if looks_like_full_snapshot {
             if let Some(record) = parse_record(data, Some(address)) {
                 self.upsert(record);
@@ -311,6 +312,7 @@ impl EventLines {
                 existing.foreground = Some(parsed);
                 return true;
             }
+            return false;
         }
 
         let Some(obj) = data.as_object() else {
@@ -324,21 +326,25 @@ impl EventLines {
             existing.finished_ms = None;
         }
 
-        if let Some(state) = obj.get("state").and_then(Value::as_str) {
-            if event_type != "status" {
+        // 仅生命周期类事件允许更新终端 state（"live"/"finished"）；
+        // status / turn 等事件的 data.state 表示 Agent 状态（如 "done"/"idle"），不能覆写终端存活状态。
+        if matches!(event_type, "updated" | "finished" | "restarted" | "lost") {
+            if let Some(state) = obj.get("state").and_then(Value::as_str) {
                 existing.state = state.to_owned();
+            } else if event_type == "finished" {
+                existing.state = "finished".to_owned();
+            } else if event_type == "restarted" {
+                existing.state = "live".to_owned();
             }
-        } else if event_type == "finished" {
-            existing.state = "finished".to_owned();
-        } else if event_type == "restarted" {
-            existing.state = "live".to_owned();
         }
 
         if let Some(name) = obj.get("name") {
             existing.name = name.as_str().map(str::to_owned);
         }
-        if let Some(title) = obj.get("title").and_then(Value::as_str) {
-            existing.title = title.to_owned();
+        if event_type != "status" {
+            if let Some(title) = obj.get("title").and_then(Value::as_str) {
+                existing.title = title.to_owned();
+            }
         }
         if let Some(labels) = obj.get("labels") {
             if let Ok(parsed) =
@@ -716,5 +722,47 @@ mod tests {
         assert_eq!(t1.signal, None);
         assert_eq!(t1.reason, None);
         assert_eq!(t1.finished_ms, None);
+    }
+
+    #[test]
+    fn turn_and_status_events_never_clobber_terminal_live_state() {
+        let mut lines = EventLines::from_snapshot(
+            0,
+            vec![TerminalRecord {
+                address: "t82".into(),
+                state: "live".into(),
+                name: Some("worker".into()),
+                title: "codex".into(),
+                pid: Some(100),
+                ..Default::default()
+            }],
+        );
+        let _ = lines.take_seen_updates();
+
+        // hc 0.1.23 的 turn 事件会在 data 中携带 Agent 轮次状态（如 "done"），不能覆盖终端的 "live" 生命周期状态。
+        let events = concat!(
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":1,"terminal":"t82","type":"status","data":{"records":{},"reported":true,"status":{"app":"codex","state":"done","title":"agent-title"},"status_ms":1000}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":2,"terminal":"t82","type":"turn","data":{"state":"done","turn":32}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":3,"terminal":"t82","type":"status","data":{"state":"idle","title":"flat-status-title"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":4,"terminal":"t82","type":"foreground","data":{"name":"child","pid":"bad-type"}}}"#,
+            "\n"
+        );
+        let batch = lines.push_bytes(events.as_bytes());
+        assert!(batch.terminals_changed);
+
+        let rec = lines.get("t82").unwrap();
+        assert!(
+            rec.is_live(),
+            "turn/status 事件后终端仍应为 live，实际: {}",
+            rec.state
+        );
+        assert_eq!(rec.state, "live");
+        assert_eq!(rec.turn, 32);
+        assert_eq!(rec.title, "codex");
+        assert_eq!(rec.name.as_deref(), Some("worker"));
+        assert_eq!(rec.pid, Some(100));
     }
 }

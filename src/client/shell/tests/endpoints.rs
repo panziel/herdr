@@ -3035,3 +3035,46 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
 }
+
+#[test]
+fn reconnect_preserves_initial_core_state_sent_before_snapshot() {
+    use crate::api::schema::AgentStatus;
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let local = ClientEndpointId::Local;
+
+    let mut first = snapshot();
+    first.boot_id = "boot-1".into();
+    first.revision = 1;
+    state.set_endpoint_snapshot_for_generation(&local, 1, Box::new(first));
+
+    // 重连到重启后的 core-host：服务端握手先发新 generation/boot_id 的 CoreState，再发 Snapshot。
+    let reconnected_core = crate::protocol::endpoint::EndpointCoreState {
+        boot_id: "boot-2".into(),
+        revision: 0,
+        focused_remote_terminal: false,
+        background_terminals: vec![crate::protocol::endpoint::EndpointCoreBackgroundTerminal {
+            address: "t82".into(),
+            label: "codex".into(),
+            cwd: "/tmp".into(),
+            machine: None,
+            status: AgentStatus::Idle,
+            parent: None,
+            peeking: false,
+        }],
+        machines: Vec::new(),
+    };
+    state.set_endpoint_core_state_for_generation(&local, 2, reconnected_core);
+
+    let mut second = snapshot();
+    second.boot_id = "boot-2".into();
+    second.revision = 0;
+    state.set_endpoint_snapshot_for_generation(&local, 2, Box::new(second));
+
+    let active = state
+        .active_core_state()
+        .expect("重连握手先到的 CoreState 不应被后续新 boot_id 快照清空");
+    assert_eq!(active.boot_id, "boot-2");
+    assert_eq!(active.background_terminals.len(), 1);
+    assert_eq!(active.background_terminals[0].address, "t82");
+}
